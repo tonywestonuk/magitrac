@@ -91,7 +91,7 @@ When you need to change a shared struct or wire format, edit it once in
 | `MAX_SONG_NOTES` | 4000 | sparse pool shared across patterns |
 | `MAX_INSTRUMENTS` | 256 | library presets |
 | `INSTRUMENT_NAME_LEN` | 12 | 11 chars + null |
-| `SONG_FILE_VERSION` | 20 | bump when `Pattern`/`Song` tail/`MAX_COLUMNS` changes |
+| `SONG_FILE_VERSION` | 21 | bump when `Pattern`/`Song` tail/`MAX_COLUMNS` changes |
 
 - `NoteNode` is the sparse note record: 8 bytes in memory (row, col, note,
   velocity, effect, param + a 16-bit `next` index).  Each pattern is a
@@ -128,7 +128,7 @@ the readers for older versions were removed on purpose (single user, every
 song already converted).  When the layout changes, bump the version and
 **ask the owner** whether a one-off conversion is wanted — don't write a
 migration reader unasked.  Old files are converted offline on the Mac with
-`tools/mgt_upgrade.py` (scans a folder, rewrites v14–v19 songs as v20, keeps
+`tools/mgt_upgrade.py` (scans a folder, rewrites v14–v20 songs as v21, keeps
 backups); extend that tool when the version is bumped.  `songCrc32()` must walk the same bytes in the
 same order as `songWriteCompact()`, or every save fails its verify.
 
@@ -177,10 +177,11 @@ tracker and Block Settings go through `PageManager`).
   on the server; with the PROC voice's SYNTH sound selected, EDIT SOUND or a
   second tap on SYNTH hands the screen to **SynthEditor**: waveform buttons,
   filter and envelope sliders, presets, BACK; the 808 and CR78 sounds turn ORGAN
-  columns into drums on the GM drum map, and show 14 narrow sliders from the
-  sound list to the right edge — the 6th to 14th go to the server as drawbars
-  and are saved in the patch's bar bytes; their readout box overlays the sound
-  buttons, which are redrawn on release; the sliders belong to the song;
+  columns into drums on the GM drum map; their 22 settings (15 on the CR78) are shown a drum
+  at a time — a row of drum tabs (KICK, SNARE, HATS, …, PERC — accent / kit tune ride on PERC;
+  `OR_808_GROUPS` / `OR_CR78_GROUPS`) above the sliders picks which — each goes to the server as ORGAN_OP_DRUM and is saved in the patch
+  (`organDrumParam`: sliders, then bar bytes, then `OrganPatch.drums`); their readout box overlays the sound buttons, which are redrawn on
+  release; the sliders belong to the song;
   swapping sound or type sends ORGAN_OP_SWAP, the server saves the old
   sound's sliders and answers with the new one's last (`MsgOrganSound`), which
   the page writes into the song; opening a song with no organ patch sends

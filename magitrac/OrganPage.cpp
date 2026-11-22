@@ -60,20 +60,25 @@ static const OrProcCfg OR_PROC[OR_PROC_N] = {
     // The subtractive synth: no sliders here — its EDIT SOUND button opens
     // the SynthEditor screen.
     { "SYNTH",      { 0, { "" } }, { 0 } },
-    // The drum machine: notes play drums on the GM drum map.  Kick decay and
-    // tone, the snare's noise, the open hat's decay, the toms' tuning.
-    // Nine more: snare and cymbal tone, cymbal decay, accent, five levels.
-    { "808",        { 14, { "BD DEC", "BD TONE", "SNAPPY", "OH DEC", "TUNE",
+    // The drum machines: notes play drums on the GM drum map.  All 22 of
+    // their settings (OrganSynth.h) — the page shows them a drum at a time
+    // (OR_808_GROUPS / OR_CR78_GROUPS); an unnamed one is unused, kept at 4.
+    // The 808: kick decay and tone, the snare's noise, the open hat's decay,
+    // the low tom's tuning; snare and cymbal tone, cymbal decay, accent, five
+    // levels; then kick, snare, mid and high tom tuning.
+    { "808",        { ORGAN_DRUM_PARAMS, { "BD DEC", "BD TONE", "SNAPPY", "OH DEC", "LOW TUNE",
                             "SD TONE", "CY TONE", "CY DEC", "ACCENT",
-                            "KICK", "SNARE", "HATS", "TOMS", "PERC" } },
-                    { 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4 } },
+                            "KICK", "SNARE", "HATS", "TOMS", "PERC",
+                            "BD TUNE", "SD TUNE", "MID TUNE", "HI TUNE", "", "", "", "" } },
+                    { 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4 } },
     // Roland's CR-78, also on the GM drum map; 4 is its factory alignment.
-    // Nine more of ours: kick click and pitch, snare pitch and ring, hat
-    // tone, conga/bongo decay, three levels.
-    { "CR78",       { 14, { "BD DEC", "SNAPPY", "HH DEC", "CY DEC", "TUNE",
+    // Ours on top: kick click and pitch, snare pitch and ring, hat tone,
+    // conga/bongo decay, three levels, conga/bongo pitch.
+    { "CR78",       { ORGAN_DRUM_PARAMS, { "BD DEC", "SNAPPY", "HH DEC", "CY DEC", "TUNE",
                             "BD TONE", "BD TUNE", "SD TUNE", "SD RING", "HAT TN",
-                            "PRC DEC", "KICK", "SNARE", "PERC" } },
-                    { 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4 } },
+                            "PRC DEC", "KICK", "SNARE", "PERC",
+                            "PRC TUNE", "", "", "", "", "", "", "" } },
+                    { 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4 } },
 };
 
 // REED's STOPS slider, 0..8 — mirror of REED_STOPS in the server's
@@ -83,16 +88,33 @@ static const char* const OR_REED_STOPS[9] = {
     "16' 8' 4' 2'", "8' 2 2/3'", "16' 8' 2 2/3'", "16' 8' 4' 2 2/3'",
 };
 
-// PROC's 5-slider column starts further left (no drawbars in that mode); a
-// drum machine's 14 run narrower from the sound list to the right edge.
-static int orKnobW(int n) { return (n > OR_KFIT) ? OR_KCOL_W_NARROW : OR_KCOL_W; }
-static int orKnobX(int type, int n, int k) {
-    if (n > OR_KFIT) {
-        int pitch = OR_KCOL_W_NARROW + OR_KCOL_GAP_NARROW;
-        return 945 - n * pitch + OR_KCOL_GAP_NARROW + k * pitch;
-    }
-    int x0 = (type == OR_TYPE_PROC) ? OR_KCOL_X0_PROC : OR_KCOL_X0;
-    return x0 + k * (OR_KCOL_W + OR_KCOL_GAP);
+// A drum machine's 14 settings, a drum to a tab: which settings (indices
+// into the sound's sliders above) and their short names under the tab.  The
+// readout box still names them in full.
+struct OrDrumGroup { const char* tab; int n; uint8_t k[4]; const char* names[4]; };
+static const OrDrumGroup OR_808_GROUPS[] = {
+    { "KICK",  4, { 0, 1, DRUM808_KICK_TUNE, 9 },   { "DECAY", "TONE", "TUNE", "LEVEL" } },
+    { "SNARE", 4, { 2, 5, DRUM808_SNARE_TUNE, 10 }, { "SNAPPY", "TONE", "TUNE", "LEVEL" } },
+    { "HATS",  4, { 3, 7, 6, 11 },                  { "OH DEC", "CY DEC", "CY TONE", "LEVEL" } },
+    // Each tuning is a tom and its conga, as on the 808.
+    { "TOMS",  4, { 4, DRUM808_MID_TUNE, DRUM808_HIGH_TUNE, 12 }, { "LOW", "MID", "HIGH", "LEVEL" } },
+    { "PERC",  2, { 13, 8 },       { "LEVEL", "ACCENT" } },
+};
+// The CR78's hats and cymbal have no level of their own; its TUNE moves every
+// pitched drum (KIT TUNE), and sits with the percussion.
+static const OrDrumGroup OR_CR78_GROUPS[] = {
+    { "KICK",  4, { 0, 5, 6, 11 },  { "DECAY", "CLICK", "TUNE", "LEVEL" } },
+    { "SNARE", 4, { 1, 7, 8, 12 },  { "SNAPPY", "TUNE", "RING", "LEVEL" } },
+    { "HATS",  3, { 2, 3, 9 },      { "HH DEC", "CY DEC", "TONE" } },
+    { "PERC",  4, { 10, CR78_PERC_TUNE, 13, 4 }, { "DECAY", "TUNE", "LEVEL", "KIT TUNE" } },
+};
+static const int OR_808_GROUP_N  = (int)(sizeof(OR_808_GROUPS)  / sizeof(OR_808_GROUPS[0]));
+static const int OR_CR78_GROUP_N = (int)(sizeof(OR_CR78_GROUPS) / sizeof(OR_CR78_GROUPS[0]));
+
+static const OrDrumGroup* orDrumGroups(int procSel, int& n) {
+    if (procSel == OR_PROC_808)  { n = OR_808_GROUP_N;  return OR_808_GROUPS; }
+    if (procSel == OR_PROC_CR78) { n = OR_CR78_GROUP_N; return OR_CR78_GROUPS; }
+    n = 0; return nullptr;
 }
 
 // Classic Hammond registrations (drawbar values 0..8, low → high footage).
@@ -146,6 +168,66 @@ uint8_t& OrganPage::knobRef(int k) {
     return (_type == OR_TYPE_PROC) ? _procKnob[_procSel][k] : _knob[_type][k];
 }
 
+// The tab on show, clamped (the other machine may have had more tabs).
+static const OrDrumGroup& orDrumGroup(int procSel, int& sel) {
+    int n; const OrDrumGroup* g = orDrumGroups(procSel, n);
+    if (sel < 0 || sel >= n) sel = 0;
+    return g[sel];
+}
+
+int OrganPage::shownKnobs() const {
+    if (!isDrums()) return orActiveCfg(_type, _procSel).n;
+    int sel = _drumGroup;
+    return orDrumGroup(_procSel, sel).n;
+}
+
+int OrganPage::knobAt(int s) const {
+    if (!isDrums()) return s;
+    int sel = _drumGroup;
+    return orDrumGroup(_procSel, sel).k[s];
+}
+
+int OrganPage::slotOf(int k) const {
+    for (int s = 0; s < shownKnobs(); s++) if (knobAt(s) == k) return s;
+    return -1;
+}
+
+int OrganPage::knobW() const { return isDrums() ? OR_DKNOB_W : OR_KCOL_W; }
+
+int OrganPage::knobX(int s) const {
+    if (isDrums()) return OR_DKNOB_X0 + s * OR_DKNOB_PITCH;
+    int x0 = (_type == OR_TYPE_PROC) ? OR_KCOL_X0_PROC : OR_KCOL_X0;
+    return x0 + s * (OR_KCOL_W + OR_KCOL_GAP);
+}
+
+int OrganPage::knobTop() const {
+    return isDrums() ? OR_DTAB_Y + OR_DTAB_H + 2 : OR_HDR_H + 2;
+}
+
+static int orDrumTabW(int n) { return (OR_DTAB_X1 - OR_DTAB_X0 - (n - 1) * OR_DTAB_GAP) / n; }
+
+void OrganPage::drawDrumTabs() {
+    int n; const OrDrumGroup* g = orDrumGroups(_procSel, n);
+    if (_drumGroup >= n) _drumGroup = 0;
+    int w = orDrumTabW(n);
+    for (int i = 0; i < n; i++) {
+        bool on = (i == _drumGroup);
+        uiButton(_d, OR_DTAB_X0 + i * (w + OR_DTAB_GAP), OR_DTAB_Y, w, OR_DTAB_H,
+                 g[i].tab, on ? COL_BLACK : COL_WHITE, on ? COL_WHITE : COL_BLACK, 2);
+    }
+}
+
+int OrganPage::hitDrumTab(int sx, int sy) const {
+    if (!isDrums() || sy < OR_DTAB_Y || sy >= OR_DTAB_Y + OR_DTAB_H) return -1;
+    int n; orDrumGroups(_procSel, n);
+    int w = orDrumTabW(n);
+    for (int i = 0; i < n; i++) {
+        int x = OR_DTAB_X0 + i * (w + OR_DTAB_GAP);
+        if (sx >= x && sx < x + w) return i;
+    }
+    return -1;
+}
+
 // One organ per song: the page's ENTIRE state (voice, drawbars, sliders,
 // effects) is the song's OrganPatch.  Any change writes it and patches the
 // 20-byte struct to the server, so a live tweak persists in the song — and
@@ -165,7 +247,7 @@ void OrganPage::applyToSong() {
         // SYNTH's settings take the drawbars' and sliders' place (OrganSynth.h).
         for (int i = 0; i < ORGAN_SYNTH_PARAMS; i++) organSynthParam(op, i) = _synth[i];
     } else if (isDrums()) {
-        // So do a drum machine's 14 (the page keeps its registration for later).
+        // So do a drum machine's (the page keeps its registration for later).
         for (int k = 0; k < ORGAN_DRUM_PARAMS; k++) organDrumParam(op, k) = knobRef(k);
     } else {
         for (int b = 0; b < ORGAN_PATCH_BARS; b++) op.bars[b] = _bars[b];
@@ -196,7 +278,7 @@ void OrganPage::adoptFromSong() {
     } else if (isDrums()) {
         bool stale = organDrumBarsStale(op);
         for (int k = 0; k < ORGAN_DRUM_PARAMS; k++) {
-            uint8_t v = (stale && k >= ORGAN_PATCH_SLIDERS) ? 4 : organDrumParam(op, k);
+            uint8_t v = (stale && k >= ORGAN_PATCH_SLIDERS && k < ORGAN_DRUM_BASE) ? 4 : organDrumParam(op, k);
             knobRef(k) = (v > 8) ? 8 : v;
         }
     } else {
@@ -317,6 +399,16 @@ int OrganPage::hitProc(int sx, int sy) const {
 
 void OrganPage::selectProc(int idx) {
     if (idx < 0 || idx >= OR_PROC_N || idx == _procSel) return;
+    // From one drum machine to the other: stay on the same drum's tab.
+    int nFrom, nTo;
+    const OrDrumGroup* from = orDrumGroups(_procSel, nFrom);
+    const OrDrumGroup* to   = orDrumGroups(idx, nTo);
+    if (from && to && _drumGroup < nFrom) {
+        int keep = 0;
+        for (int i = 0; i < nTo; i++)
+            if (!strcmp(to[i].tab, from[_drumGroup].tab)) keep = i;
+        _drumGroup = keep;
+    }
     _procSel = idx;
     swapOnServer();       // its settings come back from the server, then go in the song
     drawProcList();
@@ -410,8 +502,8 @@ static const int OR_SYNTH_EDIT_H = 110;
 
 void OrganPage::drawKnobs() {
     // Clear the column, then draw the active type's knobs (if any).  In PROC
-    // mode that's everything right of the sound list: a drum machine's wide
-    // column may be there from the sound before.
+    // mode that's everything right of the sound list: a drum machine's tabs
+    // may be there from the sound before.
     int x0 = (_type == OR_TYPE_PROC) ? OR_PRESET_X + 424 + 6 : OR_KCOL_X0;
     _d.fillRect(x0 - 6, OR_HDR_H + 2, 960 - (x0 - 6),
                 (OR_LABEL_Y + 24) - (OR_HDR_H + 2), COL_WHITE);
@@ -420,7 +512,8 @@ void OrganPage::drawKnobs() {
                  "EDIT SOUND", COL_BLACK, COL_WHITE, 3);
         return;
     }
-    for (int k = 0; k < orActiveCfg(_type, _procSel).n; k++) drawKnob(k);
+    if (isDrums()) drawDrumTabs();
+    for (int s = 0; s < shownKnobs(); s++) drawKnob(knobAt(s));
 }
 
 bool OrganPage::hitSynthEdit(int sx, int sy) const {
@@ -435,19 +528,23 @@ void OrganPage::openSynth() {
 }
 
 void OrganPage::drawKnob(int k) {
-    const int n = orActiveCfg(_type, _procSel).n;
-    const int w = orKnobW(n);
-    int x  = orKnobX(_type, n, k);
+    int s = slotOf(k);
+    if (s < 0) return;
+    const int w = knobW();
+    int x  = knobX(s);
     int cx = x + w / 2;
     int v  = knobRef(k);
     char b[4]; snprintf(b, sizeof(b), "%d", v);
 
     // Wipe this knob's slot first, else the old tab/number ghosts (e-paper).
-    _d.fillRect(x, OR_HDR_H + 2, w, (OR_LABEL_Y + 24) - (OR_HDR_H + 2), COL_WHITE);
+    int top = knobTop();
+    _d.fillRect(x, top, w, (OR_LABEL_Y + 24) - top, COL_WHITE);
 
-    _d.setTextSize(3); _d.setTextColor(COL_BLACK);
-    int nw = (int)strlen(b) * 18;
-    _d.setCursor(cx - nw / 2, OR_VAL_Y); _d.print(b);
+    if (!isDrums()) {   // (the drum tabs sit where this would go)
+        _d.setTextSize(3); _d.setTextColor(COL_BLACK);
+        int nw = (int)strlen(b) * 18;
+        _d.setCursor(cx - nw / 2, OR_VAL_Y); _d.print(b);
+    }
 
     _d.fillRect(cx - 2, OR_TOP, 4, OR_BOT - OR_TOP, COL_LTGREY);     // groove
     int tabY = OR_TOP + v * (OR_BOT - OR_TOP) / 8;
@@ -460,22 +557,23 @@ void OrganPage::drawKnob(int k) {
     _d.setCursor(cx - kw / 2, ky + (OR_KNOB_H - 16) / 2); _d.print(b);
 
     drawKnobLabel(k);
-    // A narrow column's names overhang their slots, so the wipe above nicked
-    // the neighbours'.
-    if (n > OR_KFIT) {
-        if (k > 0)     drawKnobLabel(k - 1);
-        if (k < n - 1) drawKnobLabel(k + 1);
-    }
 }
 
 void OrganPage::drawKnobLabel(int k) {
-    const OrKnobCfg& cfg = orActiveCfg(_type, _procSel);
-    int cx  = orKnobX(_type, cfg.n, k) + orKnobW(cfg.n) / 2;
-    const char* lab = cfg.names[k];
+    int s = slotOf(k);
+    if (s < 0) return;
+    int cx = knobX(s) + knobW() / 2;
+    if (isDrums()) {
+        int sel = _drumGroup;
+        const char* lab = orDrumGroup(_procSel, sel).names[s];
+        _d.setTextSize(2); _d.setTextColor(COL_BLACK);
+        _d.setCursor(cx - (int)strlen(lab) * 6, OR_LABEL_Y); _d.print(lab);
+        return;
+    }
+    const char* lab = orActiveCfg(_type, _procSel).names[k];
     _d.setTextSize(1); _d.setTextColor(COL_BLACK);
     int lw = (int)strlen(lab) * 6;
-    int ly = OR_LABEL_Y + 2 + ((cfg.n > OR_KFIT && (k & 1)) ? 11 : 0);   // narrow: two rows so names don't touch
-    _d.setCursor(cx - lw / 2, ly); _d.print(lab);
+    _d.setCursor(cx - lw / 2, OR_LABEL_Y + 2); _d.print(lab);
 }
 
 // A drum machine's level slider, in dB (0 = off).
@@ -486,13 +584,13 @@ static void orLevelTip(char* buf, size_t n, const char* name, int v) {
 
 // Left edge of the tooltip box — always just clear of the slider column, which
 // itself shifts left in PROC mode.
-static int orTipX(int type, int n) { return orKnobX(type, n, 0) - 10 - OR_TIP_W; }
+static int orTipX(int knob0X) { return knob0X - 10 - OR_TIP_W; }
 
 void OrganPage::drawKnobTip(int k) {
     const OrKnobCfg& cfg = orActiveCfg(_type, _procSel);
     if (k < 0 || k >= cfg.n) return;
 
-    int x = orTipX(_type, cfg.n);
+    int x = orTipX(knobX(0));
     _d.fillRect(x, OR_TIP_Y, OR_TIP_W, OR_TIP_H, COL_WHITE);
     _d.drawRect(x,     OR_TIP_Y,     OR_TIP_W,     OR_TIP_H,     COL_BLACK);
     _d.drawRect(x + 2, OR_TIP_Y + 2, OR_TIP_W - 4, OR_TIP_H - 4, COL_BLACK);
@@ -511,7 +609,10 @@ void OrganPage::drawKnobTip(int k) {
         if (k == 0)      snprintf(buf, sizeof(buf), "KICK %d ms", (int)drum808KickDecayMs(v));
         else if (k == 1) snprintf(buf, sizeof(buf), "TONE %d Hz", (int)drum808KickToneHz(v));
         else if (k == 3) snprintf(buf, sizeof(buf), "OPEN HAT %d ms", (int)drum808OpenHatMs(v));
-        else if (k == 4) snprintf(buf, sizeof(buf), "TOMS %s", v < 3 ? "LOW" : v > 5 ? "HIGH" : "MID");
+        else if (k == 4 || k == DRUM808_MID_TUNE || k == DRUM808_HIGH_TUNE)
+            snprintf(buf, sizeof(buf), "%s TOMS %d", k == 4 ? "LOW" : k == DRUM808_MID_TUNE ? "MID" : "HIGH", v);
+        else if (k == DRUM808_KICK_TUNE)  snprintf(buf, sizeof(buf), "KICK %+.1f", drumTuneSemis(v));
+        else if (k == DRUM808_SNARE_TUNE) snprintf(buf, sizeof(buf), "SNARE %+.1f", drumTuneSemis(v));
         else if (k == 5) snprintf(buf, sizeof(buf), "SNARE %.1f kHz", drum808SnareToneHz(v) * 0.001f);
         else if (k == 6) snprintf(buf, sizeof(buf), "CYMBAL %s", v < 3 ? "DARK" : v > 5 ? "BRIGHT" : "MID");
         else if (k == 7) snprintf(buf, sizeof(buf), "CYMBAL %d ms", (int)(1125.0f * drum808CymbalDecay(v)));
@@ -529,6 +630,7 @@ void OrganPage::drawKnobTip(int k) {
         else if (k == 8) snprintf(buf, sizeof(buf), "RING %d ms", (int)cr78SnareRingMs(v));
         else if (k == 9) snprintf(buf, sizeof(buf), "HATS %s", v < 3 ? "DARK" : v > 5 ? "BRIGHT" : "MID");
         else if (k == 10) snprintf(buf, sizeof(buf), "CONGA %d ms", (int)(150.0f * cr78PercDecay(v)));
+        else if (k == CR78_PERC_TUNE) snprintf(buf, sizeof(buf), "CONGA %+.1f", drumTuneSemis(v));
         else             orLevelTip(buf, sizeof(buf), cfg.names[k], v);
     } else {
         snprintf(buf, sizeof(buf), "%s  %d", cfg.names[k], v);
@@ -547,11 +649,11 @@ void OrganPage::hideKnobTip() {
     if (!_tipShown) return;
     _tipShown = false;
 
-    int x = orTipX(_type, orActiveCfg(_type, _procSel).n);
+    int x = orTipX(knobX(0));
     _d.fillRect(x, OR_TIP_Y, OR_TIP_W, OR_TIP_H, COL_WHITE);
 
     // Repaint whatever the box sat on top of: the sound buttons, under a drum
-    // machine's wide column; otherwise the drawbars whose columns the box
+    // machine's sliders; otherwise the drawbars whose columns the box
     // overlapped (drawBar wipes + rebuilds its own slot).
     if (_type == OR_TYPE_PROC) {
         if (x < OR_PRESET_X + 424) drawProcList();
@@ -576,18 +678,19 @@ void OrganPage::syncKnobs() {
 }
 
 void OrganPage::sendKnob(int k) {
-    if (isDrums() && k >= ORGAN_PATCH_SLIDERS)
-        gServerPairing.sendOrgan(ORGAN_OP_SET, (uint8_t)(k - ORGAN_PATCH_SLIDERS), knobRef(k));
+    if (isDrums())
+        gServerPairing.sendOrgan(ORGAN_OP_DRUM, (uint8_t)k, knobRef(k));
     else
         gServerPairing.sendOrgan(ORGAN_OP_PARAM, (uint8_t)k, knobRef(k));
 }
 
 int OrganPage::hitKnob(int sx, int sy) const {
-    if (sy < OR_HDR_H || sy >= OR_LABEL_Y) return -1;
-    const int n = orActiveCfg(_type, _procSel).n;
-    for (int k = 0; k < n; k++) {
-        int x = orKnobX(_type, n, k);
-        if (sx >= x && sx < x + orKnobW(n)) return k;
+    if (sy < (isDrums() ? knobTop() : OR_HDR_H) || sy >= OR_LABEL_Y) return -1;
+    // A drum machine's sliders are wide apart: give each the whole pitch.
+    int slack = isDrums() ? (OR_DKNOB_PITCH - OR_DKNOB_W) / 2 : 0;
+    for (int s = 0; s < shownKnobs(); s++) {
+        int x = knobX(s);
+        if (sx >= x - slack && sx < x + knobW() + slack) return knobAt(s);
     }
     return -1;
 }
@@ -731,6 +834,11 @@ OrganPage::Result OrganPage::poll() {
                     return Result::NONE;
                 }
                 if (hitSynthEdit(sx, sy)) { openSynth(); return Result::NONE; }
+                int dt = hitDrumTab(sx, sy);
+                if (dt >= 0) {
+                    if (dt != _drumGroup) { _drumGroup = dt; drawKnobs(); _d.paintLater(); }
+                    return Result::NONE;
+                }
             } else {
                 int p = hitPreset(sx, sy);
                 if (p >= 0) { applyPreset(p); return Result::NONE; }

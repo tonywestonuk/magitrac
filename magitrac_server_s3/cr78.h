@@ -68,7 +68,7 @@ struct Cr78Shared {
     float *noise, *cow, *mb;         // this block: shared noise, cowbell pair, metal bank
     // The settings, as cr78Prepare last saw them (new hits take them).
     float bdDec, snappy, snapS, hhDec, cyDec, tune;
-    float click, bdTune, sdTune, sdRing, percDec;
+    float click, bdTune, sdTune, sdRing, percDec, percTune;
     int   hatTone;                        // what the hat/cymbal filters were last built for
     float lvl[3];                         // KICK, SNARE, PERC
 };

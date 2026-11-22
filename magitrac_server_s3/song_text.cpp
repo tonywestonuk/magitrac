@@ -75,6 +75,12 @@ static void writeOrgan(const OrganPatch& op, TextBuf& out) {
         textPrintf(out, " bars=%s sliders=", bars);
         for (int i = 0; i < ORGAN_PATCH_SLIDERS; i++)
             textPrintf(out, i ? ",%u" : "%u", (unsigned)(op.sliders[i] > 8 ? 8 : op.sliders[i]));
+        if (organVoiceIsDrums(voice)) {
+            char more[ORGAN_PATCH_DRUMS + 1];
+            for (int i = 0; i < ORGAN_PATCH_DRUMS; i++) more[i] = (char)('0' + (op.drums[i] > 8 ? 8 : op.drums[i]));
+            more[ORGAN_PATCH_DRUMS] = '\0';
+            textPrintf(out, " drums=%s", more);
+        }
     }
     textPrintf(out, "\n");
 }
@@ -459,6 +465,10 @@ bool songFromText(const char* text, size_t len, const Song* base, Song* dst,
                         if (sv >= 0 && sv <= 8) op.sliders[k] = (uint8_t)sv;
                         if (*q == ',') q++;
                     }
+                }
+                if (kv(L, 1, "drums", b, sizeof(b)) && strlen(b) == ORGAN_PATCH_DRUMS) {
+                    for (int k = 0; k < ORGAN_PATCH_DRUMS; k++)
+                        if (b[k] >= '0' && b[k] <= '8') op.drums[k] = (uint8_t)(b[k] - '0');
                 }
                 organDrumBarsRepair(op);
             }

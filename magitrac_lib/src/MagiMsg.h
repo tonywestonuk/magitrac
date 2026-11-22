@@ -430,6 +430,7 @@ struct MsgSetWifiChannel {
 //  (10 was ORGAN_OP_VOCODER — the vocoder is now a procedural sound, chosen
 //   with ORGAN_OP_PROCSEL like the others.)
 //  ORGAN_OP_SYNTH     → SYNTH sound setting `index` (OrganSynthParam, 0..13) = `value`
+//  ORGAN_OP_DRUM      → drum-machine setting `index` (0..ORGAN_DRUM_PARAMS-1, OrganSynth.h) = `value`
 // The sliders belong to the song; the server also keeps each type's / PROC
 // sound's last settings (saved to its NVS) for when the performer swaps sound:
 //  ORGAN_OP_SWAP   → `index` = type, `value` = PROC sound: put the playing
@@ -442,7 +443,7 @@ enum OrganOp : uint8_t {
     ORGAN_OP_EXIT = 0, ORGAN_OP_ENTER = 1, ORGAN_OP_SET = 2, ORGAN_OP_TYPE = 3,
     ORGAN_OP_VIBCHORUS = 4, ORGAN_OP_LESLIE = 5, ORGAN_OP_DRIVE = 6, ORGAN_OP_PARAM = 7,
     ORGAN_OP_PROCSEL = 8, ORGAN_OP_REVERB = 9, ORGAN_OP_SYNTH = 11,
-    ORGAN_OP_SWAP = 12, ORGAN_OP_RECALL = 13
+    ORGAN_OP_SWAP = 12, ORGAN_OP_RECALL = 13, ORGAN_OP_DRUM = 14
 };
 struct MsgOrgan {
     uint8_t  id     = MSG_ORGAN;
@@ -452,8 +453,8 @@ struct MsgOrgan {
     uint8_t  value;   // 0..8        (ORGAN_OP_SET only)
 };
 // What the server keeps for one sound: a drawbar type's or PROC sound's
-// sliders, a drum machine's 14 (OrganSynth.h), or SYNTH's settings.
-#define ORGAN_SOUND_VALUES 14
+// sliders, a drum machine's 22 (OrganSynth.h), or SYNTH's 14 settings.
+#define ORGAN_SOUND_VALUES 22
 struct MsgOrganSound {
     uint8_t  id     = MSG_ORGAN_SOUND;
     uint16_t length = sizeof(MsgOrganSound);

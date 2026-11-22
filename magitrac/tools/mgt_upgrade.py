@@ -2,9 +2,9 @@
 """
 mgt_upgrade.py — bring old MagiTrac song files (.mgt) up to the current format.
 
-The firmware now loads only the current song-file version (v20) and refuses
+The firmware now loads only the current song-file version (v21) and refuses
 anything older ("LOAD FAILED - BAD FILE").  This tool scans a folder, finds
-every song file in an older version, and rewrites it as v20.
+every song file in an older version, and rewrites it as v21.
 
     python3 mgt_upgrade.py /Volumes/SDCARD              # convert everything
     python3 mgt_upgrade.py /Volumes/SDCARD --dry-run    # just report, change nothing
@@ -12,14 +12,14 @@ every song file in an older version, and rewrites it as v20.
 
 What it does
   * Looks at every *.mgt under the folder (sub-folders included).
-  * Files that are not songs (e.g. instruments.mgt) and songs already at v20
+  * Files that are not songs (e.g. instruments.mgt) and songs already at v21
     are left alone.
   * Each older song is converted, the original is copied into a backup folder
     (_mgt_backup_<date>_<time> inside the folder you gave), and the converted
     file replaces it.  The replacement is written to a temporary file first and
     only then swapped in, so an interrupted run cannot leave a half-written song.
 
-Supported source versions: 14, 15, 16, 17, 18, 19.
+Supported source versions: 14, 15, 16, 17, 18, 19, 20.
 (v11 and v13 are not supported — the firmware's own readers for those were
 faulty, so there is nothing trustworthy to reproduce.)
 
@@ -29,8 +29,13 @@ git commit 46ab5f3), followed by the firmware's own v20 writer.  It was checked
 against a build of that original C++ code on real v17/v18/v19 songs and on
 randomised files of every supported version.
 
-If the song format changes again (SONG_FILE_VERSION > 20), this tool must be
-extended: the layout numbers below describe v20 exactly.
+v21 (2026-11) is v20 with eight more bytes on the end of the organ patch
+(OrganPatch.drums: more drum-machine settings, 4 = as built).  They are
+written as 4s, except that an 808 song's tom tuning — one slider for all
+toms in v20 — is copied to the new MID and HIGH tunings so it sounds the same.
+
+If the song format changes again (SONG_FILE_VERSION > 21), this tool must be
+extended: the layout numbers below describe v21 exactly.
 
 Python 3.7+, standard library only.
 """
@@ -42,12 +47,12 @@ import shutil
 import struct
 import sys
 
-# ── v20 layout (magitrac_lib/src/TrackerData.h) ──────────────────────────────
+# ── v21 layout (magitrac_lib/src/TrackerData.h) ──────────────────────────────
 # Sizes / offsets are those of the firmware's structs as the compiler lays them
 # out (they are not packed: there is one alignment byte before transposeChMask
 # and one at the very end of the Song).
 MAGIC            = 0x4D414754          # "MAGT", little-endian uint32
-CURRENT_VERSION  = 20
+CURRENT_VERSION  = 21
 HEADER_SIZE      = 8                   # magic(4) version(1) pad(3)
 
 MAX_PATTERNS     = 50
@@ -64,19 +69,28 @@ PATTERNS_BYTES   = MAX_PATTERNS * PATTERN_SIZE        # 3600
 COLUMNS_BYTES    = MAX_COLUMNS * COLUMN_SIZE          # 420
 
 # Song "tail": everything from numPatterns to the end of the struct.
-TAIL_SIZE        = 174
+TAIL_SIZE        = 182
+V20_TAIL_SIZE    = 174                 # before OrganPatch.drums
 TAIL_HEAD_TO_PERFORMER_MASK = 45       # numPatterns … performerMask inclusive
 TAIL_OFF_TRANSPOSE_MASK     = 46       # uint16 (one alignment byte sits at 45)
 TAIL_OFF_PERF_PADS          = 48
 PERF_PADS_BYTES             = 104
-TAIL_OFF_ORGAN              = 152      # OrganPatch (20 bytes), new in v20
-ORGAN_BYTES                 = 20
+TAIL_OFF_ORGAN              = 152      # OrganPatch, new in v20 (20 bytes), 28 since v21
+ORGAN_BYTES                 = 28
+V20_ORGAN_BYTES             = 20
+TAIL_OFF_FLAGS              = 180      # Song::flags (172 in v20)
+ORGAN_OFF_VOICE             = 1
+ORGAN_OFF_SLIDERS           = 11
+ORGAN_OFF_DRUMS             = 20       # v21: OrganPatch.drums[8]
+ORGAN_DRUMS                 = 8
+ORGAN_VOICE_808             = 9
+DRUM808_MID_TUNE, DRUM808_HIGH_TUNE = 2, 3   # their places in .drums
 DEFAULT_TRANSPOSE_MASK      = 0xFDFF   # every MIDI channel follows transpose except ch 10 (drums)
 
 V16_COLUMNS = 8                        # column count when v15/v16 files were written
 V17_COLUMNS = 9
 
-SUPPORTED_OLD_VERSIONS = (14, 15, 16, 17, 18, 19)
+SUPPORTED_OLD_VERSIONS = (14, 15, 16, 17, 18, 19, 20)
 
 
 class MgtError(Exception):
@@ -121,7 +135,7 @@ def _read_notes(r):
 
 
 def convert(data):
-    """Convert one old song file (bytes) to v20 (bytes).
+    """Convert one old song file (bytes) to v21 (bytes).
 
     Returns (new_bytes, info) where info is a dict with 'version', 'notes' and
     'trailing' (bytes after the notes that the firmware also ignored).
@@ -156,7 +170,18 @@ def convert(data):
         columns[:ncols * COLUMN_SIZE] = r.take(ncols * COLUMN_SIZE, "the column settings")
 
     # 3. Song tail
-    if version == 19:
+    drums = TAIL_OFF_ORGAN + ORGAN_OFF_DRUMS
+    tail[drums:drums + ORGAN_DRUMS] = bytes([4] * ORGAN_DRUMS)
+    if version == 20:
+        old = r.take(V20_TAIL_SIZE, "the song settings")
+        tail[:TAIL_OFF_ORGAN + V20_ORGAN_BYTES] = old[:TAIL_OFF_ORGAN + V20_ORGAN_BYTES]
+        tail[TAIL_OFF_FLAGS] = old[TAIL_OFF_ORGAN + V20_ORGAN_BYTES]
+        organ_flags = tail[TAIL_OFF_ORGAN]
+        if (organ_flags & 1) and tail[TAIL_OFF_ORGAN + ORGAN_OFF_VOICE] == ORGAN_VOICE_808:
+            tom_tune = tail[TAIL_OFF_ORGAN + ORGAN_OFF_SLIDERS + 4]
+            tail[drums + DRUM808_MID_TUNE] = tom_tune
+            tail[drums + DRUM808_HIGH_TUNE] = tom_tune
+    elif version == 19:
         # v19 is v20 without the organ patch: everything up to it is in place,
         # followed by the old pad byte and one alignment byte.
         tail[:TAIL_OFF_ORGAN] = r.take(TAIL_OFF_ORGAN, "the song settings")
@@ -173,7 +198,7 @@ def convert(data):
     notes = _read_notes(r)
     trailing = len(data) - r.pos
 
-    # 5. Write v20.  Each block's noteHead field is not used on load, but the
+    # 5. Write v21.  Each block's noteHead field is not used on load, but the
     # firmware wrote the index of that block's first note there (0xFFFF when
     # it has none) and so do we; notes go out block by block, keeping the
     # order they had within each block.
@@ -200,7 +225,7 @@ def convert(data):
 
 
 def check_current(data):
-    """Sanity-check a v20 file's structure.  Returns the note count or raises MgtError."""
+    """Sanity-check a v21 file's structure.  Returns the note count or raises MgtError."""
     is_song, version = read_header(data)
     if not is_song or version != CURRENT_VERSION:
         raise MgtError("not a version %d song" % CURRENT_VERSION)
@@ -261,7 +286,7 @@ def upgrade_folder(root, dry_run=False, backup=True, out=sys.stdout):
 
         try:
             new_data, info = convert(data)
-            check_current(new_data)                  # the result must itself be a valid v20 file
+            check_current(new_data)                  # the result must itself be a valid v21 file
         except MgtError as e:
             counts["failed"] += 1
             say("FAILED", path, "v%s: %s" % (version, e))

@@ -430,6 +430,8 @@ static void scratchClaim() {
 static volatile uint8_t s_synthParam[ORGAN_SYNTH_PARAMS];
 static SynthBlock s_synthBlk;
 static float      s_synthBuf[BLOCK_FRAMES];   // this block's SYNTH (or 808) voices, summed
+static float      s_drumBufR[BLOCK_FRAMES];   // the drum machines: s_synthBuf is left, this is right
+static float      s_drumVoiceBuf[BLOCK_FRAMES];   // one panned drum voice before it is placed
 static uint32_t   s_synthUs = 0;              // time spent rendering them (load log)
 
 // NEBULA: a sci-fi, THX-flavoured but playable voice.  Each footage is TWO
@@ -476,6 +478,17 @@ static const float TW_H2 = 0.15f, TW_H3 = 0.08f, TW_H4 = 0.04f;
 // Drawbar registration — written by the UI task, read by the synth task.  A
 // torn read of one int is harmless (value just lags a block), so no lock.
 static volatile int s_drawbar[ORGAN_DRAWBARS] = { 8, 8, 8, 0, 0, 0, 0, 0, 0 };
+// A drum machine's settings past the sliders and drawbars (OrganSynth.h).
+static volatile int s_drumMore[ORGAN_PATCH_DRUMS] = { 4, 4, 4, 4, 4, 4, 4, 4 };
+static_assert(ORGAN_PARAMS == ORGAN_PATCH_SLIDERS && ORGAN_DRAWBARS == ORGAN_PATCH_BARS,
+              "the drum settings map onto the sliders, then the drawbars");
+static_assert(ORGAN_SOUND_VALUES >= ORGAN_DRUM_PARAMS && ORGAN_SOUND_VALUES >= ORGAN_SYNTH_PARAMS,
+              "a sound's store slot holds all its settings");
+static volatile int& drumParamRef(int k) {
+    if (k < ORGAN_PARAMS)    return s_param[k];
+    if (k < ORGAN_DRUM_BASE) return s_drawbar[k - ORGAN_PARAMS];
+    return s_drumMore[k - ORGAN_DRUM_BASE];
+}
 
 enum EnvStage { ENV_IDLE = 0, ENV_ATTACK, ENV_SUSTAIN, ENV_RELEASE };
 enum VoiceKind : uint8_t { VK_ORGAN = 0, VK_SYNTH, VK_DRUM, VK_CR78 };   // `proc` / `syn` / `drum` / `cr`
@@ -485,6 +498,7 @@ struct Voice {
     uint8_t  stage;       // EnvStage
     uint8_t  sustained;   // key released while the damper pedal was down
     uint8_t  kind;        // VK_*: which sound's state the union below holds
+    uint8_t  pan;         // 0..127, 64 = centre (the drum machines; the rest are mono)
     int32_t  env;         // Q15, 0..32767
     int32_t  clickEnv;    // Q15 key-click transient (tonewheel only)
     uint32_t rng;         // per-voice noise state (key click)
@@ -510,7 +524,7 @@ static Voice voices[ORGAN_VOICES];
 static volatile int s_voiceCount = 0;   // for the header readout
 
 // MIDI → synth event queue (lock-free across cores).
-struct OrganEvent { uint8_t on; uint8_t note; uint8_t vel; };
+struct OrganEvent { uint8_t on; uint8_t note; uint8_t vel; uint8_t pan; };
 static QueueHandle_t s_evtQueue = nullptr;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -518,9 +532,10 @@ static inline float midiHz(uint8_t note) {
     return 440.0f * powf(2.0f, (note - 69) / 12.0f);
 }
 
-static void voiceStart(Voice& v, uint8_t note, uint8_t vel) {
+static void voiceStart(Voice& v, uint8_t note, uint8_t vel, uint8_t pan) {
     bool wasLive = (v.stage != ENV_IDLE);
     v.note      = note;
+    v.pan       = pan;
     v.stage     = ENV_ATTACK;
     v.sustained = 0;
     if (s_passType == ORGAN_PROC && s_passSel == PROC_IDX_808) {
@@ -628,7 +643,7 @@ static void voiceStart(Voice& v, uint8_t note, uint8_t vel) {
     v.glideQ16 = neb ? (int32_t)(powf(2.0f, glCents / 1200.0f) * 65536.0f) : 65536;
 }
 
-static void applyNoteOn(uint8_t note, uint8_t vel) {
+static void applyNoteOn(uint8_t note, uint8_t vel, uint8_t pan) {
     // The organ sounds ignore velocity (it only gates on/off); SYNTH and the
     // drum machines use it.
     // The 808: notes off the GM drum map do nothing, a closed hat cuts off an
@@ -649,20 +664,20 @@ static void applyNoteOn(uint8_t note, uint8_t vel) {
     // Retrigger if this note is already sounding.
     for (int i = 0; i < ORGAN_VOICES && !drums; i++) {
         if (voices[i].stage != ENV_IDLE && voices[i].note == note) {
-            voiceStart(voices[i], note, vel);
+            voiceStart(voices[i], note, vel, pan);
             return;
         }
     }
     // Grab an idle voice.
     for (int i = 0; i < ORGAN_VOICES; i++) {
-        if (voices[i].stage == ENV_IDLE) { voiceStart(voices[i], note, vel); return; }
+        if (voices[i].stage == ENV_IDLE) { voiceStart(voices[i], note, vel, pan); return; }
     }
     // Steal the quietest voice (lowest envelope).
     int best = 0; int32_t lo = voices[0].env;
     for (int i = 1; i < ORGAN_VOICES; i++) {
         if (voices[i].env < lo) { lo = voices[i].env; best = i; }
     }
-    voiceStart(voices[best], note, vel);
+    voiceStart(voices[best], note, vel, pan);
 }
 
 static void applyNoteOff(uint8_t note) {
@@ -680,7 +695,7 @@ static void applyNoteOff(uint8_t note) {
 static void drainEvents() {
     OrganEvent e;
     while (s_evtQueue && xQueueReceive(s_evtQueue, &e, 0) == pdTRUE) {
-        if (e.on && e.vel > 0) applyNoteOn(e.note, e.vel);
+        if (e.on && e.vel > 0) applyNoteOn(e.note, e.vel, e.pan);
         else                   applyNoteOff(e.note);
     }
     if (!s_sustain) {
@@ -707,6 +722,27 @@ static void nebRetuneVoice(Voice& v) {
         float fa = fh * mlo, fb = fh * mhi;
         v.inc[h]  = (fa >= nyq) ? 0 : (uint32_t)((double)fa * 4294967296.0 / AUDIO_CODEC_RATE_HZ);
         v.inc2[h] = (fb >= nyq) ? 0 : (uint32_t)((double)fb * 4294967296.0 / AUDIO_CODEC_RATE_HZ);
+    }
+}
+
+// A drum voice's pan.  Centre is full level on both sides, as before pan
+// existed; off centre the far side fades (sine law), so hard left is the left
+// side alone at full level and nothing ever needs more than unity.
+static void drumPanGains(uint8_t pan, float& gl, float& gr) {
+    gl = gr = 1.0f;
+    if (pan < 64)      gr = sinf((float)pan * (1.5707963f / 64.0f));
+    else if (pan > 64) gl = sinf((float)(127 - pan) * (1.5707963f / 63.0f));
+}
+
+// Each drum voice renders alone into s_drumVoiceBuf; this adds it to the
+// two sides at its pan.
+static void drumVoicePlace(uint8_t pan) {
+    float gl, gr;
+    drumPanGains(pan, gl, gr);
+    for (int n = 0; n < BLOCK_FRAMES; n++) {
+        float x = s_drumVoiceBuf[n];
+        s_synthBuf[n] += x * gl;
+        s_drumBufR[n] += x * gr;
     }
 }
 
@@ -831,9 +867,8 @@ static void renderBlock(int16_t* out) {
     bool  drumSel   = proc && procSel == PROC_IDX_808;
     if (drumSel) {
         int64_t t0 = esp_timer_get_time();
-        int sp[ORGAN_DRUM_PARAMS];           // the sliders, then the drawbar bytes (OrganSynth.h)
-        for (int k = 0; k < ORGAN_DRUM_PARAMS; k++)
-            sp[k] = (k < 5) ? s_param[k] : s_drawbar[k - 5];
+        int sp[ORGAN_DRUM_PARAMS];
+        for (int k = 0; k < ORGAN_DRUM_PARAMS; k++) sp[k] = drumParamRef(k);
         uint32_t mask = 0;
         for (int i = 0; i < ORGAN_VOICES; i++) {
             Voice& v = voices[i];
@@ -844,22 +879,25 @@ static void renderBlock(int16_t* out) {
         drumPrepare(s_scratch.drum.shared, sp, mask, BLOCK_FRAMES, ORGAN_DRUM_PARAMS);
         synthScale = 32767.0f * 8.0f * (float)procGain;
         memset(s_synthBuf, 0, sizeof(s_synthBuf));
+        memset(s_drumBufR, 0, sizeof(s_drumBufR));
         for (int i = 0; i < ORGAN_VOICES; i++) {
             Voice& v = voices[i];
             if (v.stage == ENV_IDLE) continue;
-            if (!drumRender(v.drum, s_scratch.drum.shared, s_synthBuf, BLOCK_FRAMES)) { v.stage = ENV_IDLE; v.env = 0; }
+            memset(s_drumVoiceBuf, 0, sizeof(s_drumVoiceBuf));
+            if (!drumRender(v.drum, s_scratch.drum.shared, s_drumVoiceBuf, BLOCK_FRAMES)) { v.stage = ENV_IDLE; v.env = 0; }
             else v.env = (int32_t)(drumLevel(v.drum) * 32767.0f);
+            drumVoicePlace(v.pan);
         }
         drumBus(s_synthBuf, BLOCK_FRAMES);
+        drumBus(s_drumBufR, BLOCK_FRAMES);
         s_synthUs = (uint32_t)(esp_timer_get_time() - t0);
     }
     // The CR78: the same again, through the same limiter.
     if (proc && procSel == PROC_IDX_CR78) {
         drumSel = true;
         int64_t t0 = esp_timer_get_time();
-        int sp[ORGAN_DRUM_PARAMS];           // the sliders, then the drawbar bytes (OrganSynth.h)
-        for (int k = 0; k < ORGAN_DRUM_PARAMS; k++)
-            sp[k] = (k < 5) ? s_param[k] : s_drawbar[k - 5];
+        int sp[ORGAN_DRUM_PARAMS];
+        for (int k = 0; k < ORGAN_DRUM_PARAMS; k++) sp[k] = drumParamRef(k);
         uint32_t mask = 0;
         for (int i = 0; i < ORGAN_VOICES; i++) {
             Voice& v = voices[i];
@@ -870,13 +908,17 @@ static void renderBlock(int16_t* out) {
         cr78Prepare(s_scratch.cr78.shared, sp, mask, BLOCK_FRAMES, ORGAN_DRUM_PARAMS);
         synthScale = 32767.0f * 8.0f * (float)procGain;
         memset(s_synthBuf, 0, sizeof(s_synthBuf));
+        memset(s_drumBufR, 0, sizeof(s_drumBufR));
         for (int i = 0; i < ORGAN_VOICES; i++) {
             Voice& v = voices[i];
             if (v.stage == ENV_IDLE) continue;
-            if (!cr78Render(v.cr, s_scratch.cr78.shared, s_synthBuf, BLOCK_FRAMES)) { v.stage = ENV_IDLE; v.env = 0; }
+            memset(s_drumVoiceBuf, 0, sizeof(s_drumVoiceBuf));
+            if (!cr78Render(v.cr, s_scratch.cr78.shared, s_drumVoiceBuf, BLOCK_FRAMES)) { v.stage = ENV_IDLE; v.env = 0; }
             else v.env = (int32_t)(cr78Level(v.cr) * 32767.0f);
+            drumVoicePlace(v.pan);
         }
         drumBus(s_synthBuf, BLOCK_FRAMES);
+        drumBus(s_drumBufR, BLOCK_FRAMES);
         s_synthUs = (uint32_t)(esp_timer_get_time() - t0);
     }
 
@@ -917,8 +959,12 @@ static void renderBlock(int16_t* out) {
     uint32_t leslieInc = (uint32_t)((double)s_leslieRate * 4294967296.0 / AUDIO_CODEC_RATE_HZ);
 
     for (int n = 0; n < BLOCK_FRAMES; n++) {
-        int32_t mix = 0;
-        if (synthSel || drumSel) mix = (int32_t)(s_synthBuf[n] * synthScale);
+        int32_t mix = 0, side = 0;
+        if (synthSel) mix = (int32_t)(s_synthBuf[n] * synthScale);
+        if (drumSel) {   // panned drums: the mid takes the usual mono path, the side rejoins after the Leslie
+            mix  = (int32_t)((s_synthBuf[n] + s_drumBufR[n]) * 0.5f * synthScale);
+            side = (int32_t)((s_synthBuf[n] - s_drumBufR[n]) * 0.5f * synthScale) >> ORGAN_MASTER_SHIFT;
+        }
 
         for (int i = 0; i < ORGAN_VOICES && !synthSel && !drumSel; i++) {
             Voice& v = voices[i];
@@ -1104,6 +1150,8 @@ static void renderBlock(int16_t* out) {
             l = ((int32_t)dopL * ampL) >> 15;
             r = ((int32_t)dopR * ampR) >> 15;
         }
+        l += side;
+        r -= side;
 
         // 4. Stereo reverb — mono-fed comb/allpass bank per channel, added on
         // top of the dry signal.  The tail keeps ringing after note-off (the
@@ -1332,15 +1380,15 @@ void organSetActive(bool on) {
 
 bool organActive() { return s_active; }
 
-void organNoteOn(uint8_t note, uint8_t velocity) {
+void organNoteOn(uint8_t note, uint8_t velocity, uint8_t pan) {
     if (!s_active || !s_evtQueue) return;
-    OrganEvent e{ 1, note, velocity };
+    OrganEvent e{ 1, note, velocity, (uint8_t)(pan > 127 ? 127 : pan) };
     xQueueSend(s_evtQueue, &e, 0);
 }
 
 void organNoteOff(uint8_t note) {
     if (!s_active || !s_evtQueue) return;
-    OrganEvent e{ 0, note, 0 };
+    OrganEvent e{ 0, note, 0, 64 };
     xQueueSend(s_evtQueue, &e, 0);
 }
 
@@ -1356,6 +1404,14 @@ void organSetDrawbar(int i, int value) {
 }
 
 int organVoiceCount() { return s_voiceCount; }
+
+void organSetDrumParam(int idx, int value) {
+    if (idx < 0 || idx >= ORGAN_DRUM_PARAMS) return;
+    drumParamRef(idx) = value < 0 ? 0 : value > 8 ? 8 : value;
+}
+int organGetDrumParam(int idx) {
+    return (idx >= 0 && idx < ORGAN_DRUM_PARAMS) ? drumParamRef(idx) : 0;
+}
 
 void organSetType(int t) {
     if (t >= 0 && t < ORGAN_TYPE_COUNT) s_type = t;   // applies to notes played next
@@ -1411,7 +1467,7 @@ void organSetSynthParam(int idx, int value) {
 // few seconds after a swap, never while the song plays (a flash write stalls
 // the other core).
 //   drawbar type / PROC sound: its sliders [0..4]
-//   a drum machine:            the sliders, then the drawbars (OrganSynth.h)
+//   a drum machine:            its 22 settings (OrganSynth.h)
 //   SYNTH:                     its 14 settings
 #define STORE_SLOTS (ORGAN_TYPE_COUNT - 1 + PROC_SOUND_COUNT)
 static uint8_t  s_store[STORE_SLOTS][ORGAN_SOUND_VALUES];
@@ -1431,18 +1487,18 @@ static bool slotIsDrums(int slot) {
 
 static void storeRead(int slot, uint8_t* d) {   // the live settings, as that slot holds them
     for (int k = 0; k < ORGAN_SOUND_VALUES; k++) {
-        if (slotIsSynth(slot))   d[k] = (uint8_t)s_synthParam[k];
-        else if (k < ORGAN_PARAMS) d[k] = (uint8_t)s_param[k];
-        else if (slotIsDrums(slot)) d[k] = (uint8_t)s_drawbar[k - ORGAN_PARAMS];
+        if (slotIsSynth(slot))        d[k] = (k < ORGAN_SYNTH_PARAMS) ? (uint8_t)s_synthParam[k] : 0;
+        else if (slotIsDrums(slot))   d[k] = (k < ORGAN_DRUM_PARAMS) ? (uint8_t)drumParamRef(k) : 4;
+        else if (k < ORGAN_PARAMS)    d[k] = (uint8_t)s_param[k];
         else d[k] = 0;
     }
 }
 static void storeGive(int slot) {        // slot → live
     const uint8_t* d = s_store[slot];
     for (int k = 0; k < ORGAN_SOUND_VALUES; k++) {
-        if (slotIsSynth(slot))      s_synthParam[k] = organSynthClamp(k, d[k]);
+        if (slotIsSynth(slot)) { if (k < ORGAN_SYNTH_PARAMS) s_synthParam[k] = organSynthClamp(k, d[k]); }
+        else if (slotIsDrums(slot)) organSetDrumParam(k, d[k]);
         else if (k < ORGAN_PARAMS)  s_param[k] = d[k] > 8 ? 8 : d[k];
-        else if (slotIsDrums(slot)) s_drawbar[k - ORGAN_PARAMS] = d[k] > 8 ? 8 : d[k];
     }
     if (s_type == ORGAN_NEBULA) s_nebRetune = true;
 }
@@ -1471,17 +1527,26 @@ void organStoreBegin() {
     for (int p = 0; p < PROC_SOUND_COUNT; p++) {
         int slot = ORGAN_TYPE_COUNT - 1 + p;
         if (slotIsSynth(slot)) {
-            memcpy(s_store[slot], ORGAN_SYNTH_DEFAULT, ORGAN_SOUND_VALUES);
+            memcpy(s_store[slot], ORGAN_SYNTH_DEFAULT, ORGAN_SYNTH_PARAMS);
             continue;
         }
         for (int k = 0; k < ORGAN_PARAMS; k++) s_store[slot][k] = PROC_SOUNDS[p].pdef[k];
         if (slotIsDrums(slot))
             for (int k = ORGAN_PARAMS; k < ORGAN_SOUND_VALUES; k++) s_store[slot][k] = 4;
     }
+    // Saved before the drum machines had 22 settings: 14 a slot.  Bring those
+    // over; the new ones keep their defaults (4).
+    static const int OLD_VALUES = 14;
     Preferences prefs;
     if (prefs.begin(STORE_NS, true)) {
-        if (prefs.getBytesLength("slots") == sizeof(s_store))
+        size_t len = prefs.getBytesLength("slots");
+        if (len == sizeof(s_store)) {
             prefs.getBytes("slots", s_store, sizeof(s_store));
+        } else if (len == (size_t)STORE_SLOTS * OLD_VALUES) {
+            uint8_t old[STORE_SLOTS][OLD_VALUES];
+            prefs.getBytes("slots", old, sizeof(old));
+            for (int s = 0; s < STORE_SLOTS; s++) memcpy(s_store[s], old[s], OLD_VALUES);
+        }
         prefs.end();
     }
     memcpy(s_storeSaved, s_store, sizeof(s_store));

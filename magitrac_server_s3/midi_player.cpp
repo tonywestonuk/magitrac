@@ -133,6 +133,16 @@ static uint16_t seqActiveGen[MAX_COLUMNS]  = {};
 static bool     seqPpPressed[MAX_COLUMNS] = {};
 // MIDI channel (0-based) for each column's active note — needed for correct note-off
 static uint8_t  seqActiveChan[MAX_COLUMNS] = {};
+// Organ columns' pan (the last PAN effect each played, 64 = centre).  Unlike a
+// MIDI synth's CC 10 it is per column, so a hats column and a toms column can
+// sit apart, and it goes back to centre on PLAY and on a new song.
+static uint8_t  seqOrganPan[MAX_COLUMNS];
+static void seqOrganPanReset() { memset(seqOrganPan, 64, sizeof(seqOrganPan)); }
+// The pan an organ note sounds at: its own PAN effect, else its column's.
+static inline uint8_t seqOrganNotePan(uint8_t col, uint8_t effect, uint8_t param) {
+    if (effect == EFFECT_PAN) return param > 127 ? 127 : param;
+    return col < MAX_COLUMNS ? seqOrganPan[col] : 64;
+}
 // Retrigger (ratchet) state per output column.  A note with EFFECT_RTRG fires
 // its first hit at row time (the normal note-on) and then `left` more hits at
 // `intervalMs` spacing, subdividing the row — so "play twice" is two evenly
@@ -769,14 +779,17 @@ static void seqOrganApplySongPatch() {
         for (int k = 0; k < ORGAN_SYNTH_PARAMS; k++)
             if (organGetSynthParam(k) != organSynthParam(op, k))
                 organSetSynthParam(k, organSynthParam(op, k));
+    } else if (organVoiceIsDrums(op.voice)) {
+        bool stale = organDrumBarsStale(op);   // nine of its settings ride the drawbar bytes
+        for (int k = 0; k < ORGAN_DRUM_PARAMS; k++) {
+            uint8_t v = (stale && k >= ORGAN_PATCH_SLIDERS && k < ORGAN_DRUM_BASE) ? 4 : organDrumParam(op, k);
+            if (organGetDrumParam(k) != v) organSetDrumParam(k, v);
+        }
     } else {
         for (int k = 0; k < ORGAN_PATCH_SLIDERS; k++)
             if (organGetParam(k) != op.sliders[k]) organSetParam(k, op.sliders[k]);
-        bool stale = organDrumBarsStale(op);   // a drum machine's extra settings ride the drawbars
-        for (int b = 0; b < ORGAN_PATCH_BARS; b++) {
-            uint8_t v = stale ? 4 : op.bars[b];
-            if (organGetDrawbar(b) != v) organSetDrawbar(b, v);
-        }
+        for (int b = 0; b < ORGAN_PATCH_BARS; b++)
+            if (organGetDrawbar(b) != op.bars[b]) organSetDrawbar(b, op.bars[b]);
     }
     if (organGetVibChorus() != op.vibChorus) organSetVibChorus(op.vibChorus);
     if (organGetLeslie()    != op.leslie)    organSetLeslie(op.leslie);
@@ -933,6 +946,8 @@ static void seqPlayRow() {
             const ColumnSettings& csP = s->columns[nn.col];
             if (seqIsMidiChan(csP.midiChannel) && !csP.mute)
                 seqSendPan((uint8_t)(csP.midiChannel - 1), nn.param);
+            else if (csP.midiChannel == ORGAN_CHANNEL)
+                seqOrganPan[nn.col] = nn.param > 127 ? 127 : nn.param;
         }
 
         if (nn.col == INPUT_COLUMN) {
@@ -1028,7 +1043,7 @@ static void seqPlayRow() {
                 if (raw < 0)   raw = 0;
                 if (raw > 127) raw = 127;
                 uint8_t vel = (nn.velocity & 0x80) ? 100 : nn.velocity;
-                organNoteOn((uint8_t)raw, vel ? vel : 100);
+                organNoteOn((uint8_t)raw, vel ? vel : 100, seqOrganPan[col]);
                 seqSetActive(col, (uint8_t)raw, SEQ_CHAN_ORGAN);   // route stop to the organ
                 continue;
             }
@@ -1787,7 +1802,7 @@ static void seqPlayPreviewRow() {
                     if (raw < 0)   raw = 0;
                     if (raw > 127) raw = 127;
                     uint8_t vel = (nn.velocity & 0x80) ? 100 : nn.velocity;
-                    organNoteOn((uint8_t)raw, vel ? vel : 100);
+                    organNoteOn((uint8_t)raw, vel ? vel : 100, seqOrganNotePan(seqPreviewCol, nn.effect, nn.param));
                     seqSetActive(seqPreviewCol, (uint8_t)raw, SEQ_CHAN_ORGAN);
                     return;
                 }
@@ -1834,6 +1849,7 @@ static void seqStartImpl() {
     memset(seqChanProg,     0xFF, sizeof(seqChanProg));
     memset(seqChanVol,      0xFF, sizeof(seqChanVol));
     memset(seqPpPressed,    0,    sizeof(seqPpPressed));
+    seqOrganPanReset();
 
     const Song* s = seqSong();
     uint8_t startPat = s->startPattern < seqNumPat(s) ? s->startPattern : 0;
@@ -2005,7 +2021,7 @@ static void seqAuditionNoteImpl(uint8_t pat, uint8_t row, uint8_t col) {
         if (raw < 0)   raw = 0;
         if (raw > 127) raw = 127;
         uint8_t vel = (nn.velocity & 0x80) ? 100 : nn.velocity;
-        organNoteOn((uint8_t)raw, vel ? vel : 100);
+        organNoteOn((uint8_t)raw, vel ? vel : 100, seqOrganNotePan(col, nn.effect, nn.param));
         seqSetActive(col, (uint8_t)raw, SEQ_CHAN_ORGAN);
         seqAuditionCol   = col;
         seqAuditionEndMs = millis() + 500;
@@ -2243,6 +2259,7 @@ static void seqSlotEnableImpl() {
 }
 
 static void seqResetImpl() {
+    seqOrganPanReset();
     seqFumbleOn = false;   // the saved "before the key" position is no longer valid
     // Clamp seqPattern against the *current* song.  Every song-replacement
     // path (load from SD, client push, new song) lands here while seqPattern

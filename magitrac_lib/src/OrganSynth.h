@@ -47,19 +47,31 @@ static inline float drum808KickDecayMs(int v) { return 50.0f + 62.5f * (float)v;
 static inline float drum808KickToneHz(int v)  { return 200.0f + 250.0f * (float)v; } // low-pass 200 .. 2200 Hz
 static inline float drum808Snappy(int v)      { return (float)v / 8.0f; }            // snare noise 0 .. 1
 static inline float drum808OpenHatMs(int v)   { return 90.0f + 45.0f * (float)v; }   // 90 .. 450 ms
-static inline float drum808Tune(int v)        { return (float)v / 8.0f; }            // toms/congas low .. high pitch
+static inline float drum808Tune(int v)        { return (float)v / 8.0f; }            // a tom + conga pair, low .. high pitch
 
-// ── The drum machines' 14 settings ──────────────────────────────────────────
-// The five sliders, then nine more kept in the drawbar bytes (a drum machine
-// has no drawbars), so a song needs no new room for them.  All 0..8, 4 = the
-// machine as built.
-#define ORGAN_DRUM_PARAMS 14
+// ── The drum machines' 22 settings ──────────────────────────────────────────
+// The five sliders, nine more kept in the drawbar bytes (a drum machine has no
+// drawbars), then OrganPatch.drums.  All 0..8, 4 = the machine as built; a
+// setting a machine doesn't use is kept at 4.
+#define ORGAN_DRUM_BASE   (ORGAN_PATCH_SLIDERS + ORGAN_PATCH_BARS)   // 14: the first in .drums
+#define ORGAN_DRUM_PARAMS (ORGAN_DRUM_BASE + ORGAN_PATCH_DRUMS)      // 22
 static inline uint8_t& organDrumParam(OrganPatch& op, int i) {
-    return (i < ORGAN_PATCH_SLIDERS) ? op.sliders[i] : op.bars[i - ORGAN_PATCH_SLIDERS];
+    if (i < ORGAN_PATCH_SLIDERS) return op.sliders[i];
+    if (i < ORGAN_DRUM_BASE)     return op.bars[i - ORGAN_PATCH_SLIDERS];
+    return op.drums[i - ORGAN_DRUM_BASE];
 }
 static inline uint8_t organDrumParam(const OrganPatch& op, int i) {
-    return (i < ORGAN_PATCH_SLIDERS) ? op.sliders[i] : op.bars[i - ORGAN_PATCH_SLIDERS];
+    return organDrumParam(const_cast<OrganPatch&>(op), i);
 }
+// 808 [14..17]: KICK TUNE, SNARE TUNE, MID TUNE, HIGH TUNE ([4] is the low
+// tom + conga).  CR78 [14]: PERC TUNE (congas and bongos).
+#define DRUM808_KICK_TUNE  14
+#define DRUM808_SNARE_TUNE 15
+#define DRUM808_MID_TUNE   16
+#define DRUM808_HIGH_TUNE  17
+#define CR78_PERC_TUNE     14
+static inline float drumTuneSemis(int v)       { return (float)(v - 4) * 1.5f; }   // ±6 semitones
+static inline float drumTuneRatio(int v)       { return powf(2.0f, drumTuneSemis(v) / 12.0f); }
 static inline float drumOctaves(int v, float perStep) { return powf(2.0f, (float)(v - 4) * perStep); }
 // A level slider: 0 = off, otherwise 3 dB a step (4 = as built, 8 = +12 dB).
 static inline float drumLevelGain(int v)       { return (v <= 0) ? 0.0f : powf(10.0f, (float)(v - 4) * 0.15f); }

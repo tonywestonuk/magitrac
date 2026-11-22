@@ -7,8 +7,10 @@
 // it — the same oscillators, filters, envelope shapes, times and levels:
 //   BD  sine swept 98 → 48 Hz + 1 ms click, low-pass (TONE), soft clip
 //   SD  476 + 238 Hz sines (50 ms) + high-passed noise (75 ms, SNAPPY)
-//   toms / congas  a sine per drum (TUNE between two pitches) + click,
-//       the toms also a little low-passed pink noise
+//   toms / congas  a sine per drum + click, the toms also a little
+//       low-passed pink noise; LOW, MID and HIGH TUNE each set a tom and
+//       its conga between two pitches, as on the 808
+//   (ours: KICK and SNARE TUNE move those drums' pitches ±6 semitones)
 //   RS  480 Hz sine and a 1750 Hz triangle through a half-wave rectifier and
 //       a 10 ms "swing" VCA, high-passed;  CL  2450 Hz triangle, 40 ms
 //   CP  band-passed noise: four 10 ms saw bursts + a 115 ms tail
@@ -57,7 +59,8 @@ struct DrumShared {
     float zM10[2], zM5[2], zSn[2], zCp[2], zMa[2], zTm[2];
     float *metal10, *metal5, *snare, *clap, *mar, *tom, *cow;   // this block, pre-VCA
     // The sliders, as drumPrepare last saw them (new hits take them).
-    float bdDecMs, ohDecMs, snappy, tune;
+    float bdDecMs, ohDecMs, snappy, tomTune[3];   // tomTune: LOW, MID, HIGH (tom + conga)
+    float kickTune, snareTune;            // pitch ratios
     int   bdTone, sdTone, cyDec;          // what bdLp / snHp / cyK were last built for
     float cyTone, cyScale, accent;
     float lvl[5];                         // KICK, SNARE, HATS, TOMS, PERC

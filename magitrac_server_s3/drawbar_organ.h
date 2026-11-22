@@ -33,8 +33,9 @@ void organSetActive(bool on);
 bool organActive();
 
 // Live note events — safe to call from the MIDI task.  Enqueued, applied by
-// the synth task.  velocity 0 on note-on is treated as note-off.
-void organNoteOn(uint8_t note, uint8_t velocity);
+// the synth task.  velocity 0 on note-on is treated as note-off.  pan 0..127
+// (64 = centre) places the note; only the drum machines honour it.
+void organNoteOn(uint8_t note, uint8_t velocity, uint8_t pan = 64);
 void organNoteOff(uint8_t note);
 
 // Drawbar registration, 0..8 per bar (index 0 = 16', 8 = 1').
@@ -95,4 +96,8 @@ int  organGetProcSound();
 // SYNTH (PROC_IDX_SYNTH) — its 14 settings, OrganSynthParam order and ranges
 // (OrganSynth.h).  Live: they apply to sounding notes from the next block.
 void organSetSynthParam(int idx, int value);
+// A drum machine's settings, 0..ORGAN_DRUM_PARAMS-1 (OrganSynth.h): the
+// sliders, then the drawbars, then the rest.  0..8.
+void organSetDrumParam(int idx, int value);
+int  organGetDrumParam(int idx);
 int  organGetSynthParam(int idx);

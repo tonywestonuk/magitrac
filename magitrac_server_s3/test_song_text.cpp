@@ -321,9 +321,12 @@ static void testOrgan() {
     organPatchSetVoice(base->organ, ORGAN_VOICE_808);
     t = makeBuf(64 * 1024);
     songToText(base, t);
-    check(strstr(t.p, "ORGAN voice=808 ") != nullptr && strstr(t.p, "sliders=4,4,4,4,4") != nullptr,
-          "808 patch written as an ORGAN line");
+    check(strstr(t.p, "ORGAN voice=808 ") != nullptr && strstr(t.p, "sliders=4,4,4,4,4 drums=44444444\n") != nullptr,
+          "808 patch written as an ORGAN line, with its drums= settings");
     free(t.p);
+    check(parseText("ORGAN voice=808 drums=62354444\n", base, out, r) && !r.err[0] &&
+          out->organ.drums[0] == 6 && out->organ.drums[2] == 3 && out->organ.drums[7] == 4,
+          "808 drums= read back");
     check(organProcFromVoice(ORGAN_VOICE_808) == ORGAN_PROC_808 &&
           organVoiceFromProc(ORGAN_PROC_808) == ORGAN_VOICE_808 &&
           organVoiceFromProc(ORGAN_PROC_SYNTH) == ORGAN_VOICE_SYNTH &&

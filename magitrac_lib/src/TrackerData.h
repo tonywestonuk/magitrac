@@ -186,6 +186,7 @@ struct ColumnSettings {
 // to the synth's s_param in order).
 #define ORGAN_PATCH_BARS    9
 #define ORGAN_PATCH_SLIDERS 5
+#define ORGAN_PATCH_DRUMS   8   // v21: more drum-machine settings (OrganSynth.h)
 struct OrganPatch {
     uint8_t flags;                        // bit0 = present
     uint8_t voice;                        // 0..3 = synth types, 4+k = procedural sound k
@@ -196,8 +197,9 @@ struct OrganPatch {
     uint8_t drive;                        // 0=off, 1=on
     uint8_t reverb;                       // 0=off, 1=room, 2=hall (was _pad, so
                                           // pre-reverb v20 songs read as OFF)
+    uint8_t drums[ORGAN_PATCH_DRUMS];     // a drum machine's 15th.. settings, 4 = as built
 };
-// sizeof(OrganPatch) = 20
+// sizeof(OrganPatch) = 28
 
 struct Pattern {
     uint16_t       noteHead;       // index into Song::notePool of first note (NOTE_NULL = empty)
@@ -288,11 +290,11 @@ struct SerializedNote {
     uint8_t param;
 };
 
-// .mgt file layout (v20 compact — the current SONG_FILE_VERSION):
+// .mgt file layout (v21 compact — the current SONG_FILE_VERSION):
 //   [ SongFileHeader              ]  (8 bytes)
 //   [ Pattern x MAX_PATTERNS      ]  (72 x 50 = 3600 bytes; noteHead ignored on load)
 //   [ ColumnSettings x MAX_COLUMNS ] (20 x 21 = 420 bytes; per-song column config)
-//   [ Song tail                   ]  (numPatterns ... flags, plus the struct's
+//   [ Song tail                   ]  (182 bytes: numPatterns ... flags, plus the struct's
 //                                     trailing alignment byte — written as
 //                                     sizeof(Song) - offsetof(Song, numPatterns))
 //   [ uint16_t noteCount          ]  (2 bytes)
@@ -308,7 +310,7 @@ struct SerializedNote {
 // or when MAX_COLUMNS changes (it sizes Song::columns).
 
 #define SONG_FILE_MAGIC   0x4D414754UL   // "MAGT" as uint32
-#define SONG_FILE_VERSION 20   // v20: OrganPatch added to the Song tail
+#define SONG_FILE_VERSION 21   // v20: OrganPatch added to the Song tail; v21: OrganPatch.drums
 
 struct SongFileHeader {
     uint32_t magic;    // must equal SONG_FILE_MAGIC

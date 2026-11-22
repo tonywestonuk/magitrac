@@ -81,7 +81,9 @@ void organSetActive(bool on) {
     if (!on && _mockOrganActive) _mockOrganOffCalls++;
     _mockOrganActive = on;
 }
-void organNoteOn(uint8_t, uint8_t) {}
+static int     _mockOrganOnCount = 0;     // organ note-ons, and the pan of the last
+static uint8_t _mockOrganLastPan = 0;
+void organNoteOn(uint8_t, uint8_t, uint8_t pan) { _mockOrganOnCount++; _mockOrganLastPan = pan; }
 void organNoteOff(uint8_t) {}
 void organSetSustain(bool) {}
 int  organGetType() { return 0; }
@@ -101,6 +103,8 @@ void organSetDrive(int) {}
 int  organGetReverb() { return 0; }
 void organSetReverb(int) {}
 int  organGetSynthParam(int) { return 0; }
+int  organGetDrumParam(int) { return 0; }
+void organSetDrumParam(int, int) {}
 void organSetSynthParam(int, int) {}
 
 // ── External state required by midi_player.cpp ───────────────────────────────
@@ -1332,6 +1336,43 @@ static void test_pan_effect_ignored_where_it_does_not_apply() {
     sequencerStop();
 }
 
+// Organ columns keep their own pan (the drum machines place each hit by it):
+// a PAN row sets it for that column only, a PAN with a note pans that note,
+// it holds until the next PAN, and PLAY puts every column back to centre.
+static void test_pan_effect_on_organ_columns() {
+    printf("\ntest_pan_effect_on_organ_columns\n");
+    Song* song = buildPlainSong();
+    song->columns[2].midiChannel = ORGAN_CHANNEL;
+    song->columns[3].midiChannel = ORGAN_CHANNEL;
+    uint8_t n = makeNote(0, 4);
+    putNote(song, 0, 0, 2, n, EFFECT_PAN, 0x10);           // hit + pan left, col 2
+    putNote(song, 0, 1, 3, n);                             // col 3: untouched → centre
+    putNote(song, 0, 2, 2, n);                             // col 2 again: stays left
+    putNote(song, 0, 3, 2, NOTE_EMPTY, EFFECT_PAN, 0xC8);  // pan only, over range
+    putNote(song, 0, 4, 2, n);
+    _mockMs = 0; txReset();
+    sequencerStart();
+    sequencerTick();                                        // row 0
+    CHECK(_mockOrganOnCount > 0 && _mockOrganLastPan == 0x10, "row 0: the hit sounds at its own PAN");
+    int cc10 = 0;
+    for (uint8_t ch = 0; ch < 16; ch++) cc10 += txCount((uint8_t)(0xB0 | ch), 10);
+    CHECK(cc10 == 0,                         "an organ PAN sends no MIDI CC 10");
+    tickNextRow();                                          // row 1
+    CHECK(_mockOrganLastPan == 64,           "row 1: another organ column is still centred");
+    tickNextRow();                                          // row 2
+    CHECK(_mockOrganLastPan == 0x10,         "row 2: the column keeps its pan for later hits");
+    tickNextRow(); tickNextRow();                           // rows 3, 4
+    CHECK(_mockOrganLastPan == 127,          "row 4: a PAN row with no note moves the column (C8 → 127)");
+    sequencerStop();
+
+    putNote(song, 0, 0, 2, n);                              // row 0 now has no PAN
+    _mockMs = 0;
+    sequencerStart();
+    sequencerTick();
+    CHECK(_mockOrganLastPan == 64,           "PLAY puts organ columns back to centre");
+    sequencerStop();
+}
+
 // ── Sample page: MIDI keys play a sample, pads, and the sample's own TUNE ────
 
 // Queue raw MIDI-in bytes and run the parser over them.
@@ -1900,6 +1941,7 @@ int main() {
     test_fumble_e_f_g_lands_on_g_block();
     test_pan_effect_sends_cc10();
     test_pan_effect_ignored_where_it_does_not_apply();
+    test_pan_effect_on_organ_columns();
     test_sample_keys_play_the_sample_not_step_input();
     test_sample_keys_lease_expires();
     test_sample_keys_and_pads_over_a_running_song();

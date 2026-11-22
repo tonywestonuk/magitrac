@@ -76,16 +76,23 @@ static const int OR_LABEL_Y  = 484;    // footage label row
 
 // Per-type knob column on the right edge (vertical sliders 0..8).
 // PROC mode has no drawbars, so its column starts further left and fits 5.
-// The drum machines have 14 (OrganSynth.h): narrower, from just right of the
-// sound list, with their names in two staggered rows.
+// The drum machines have 14 (OrganSynth.h), shown a drum at a time: a row of
+// drum tabs above the sliders picks which drum's (OrDrumGroup in the .cpp).
 static const int OR_NKNOB        = ORGAN_DRUM_PARAMS;   // max sliders a type/sound can show
-static const int OR_KFIT         = 5;    // more than this → the narrow layout
-static const int OR_KCOL_W_NARROW = 32;
-static const int OR_KCOL_GAP_NARROW = 4;
 static const int OR_KCOL_X0      = 812;  // drawbar types (3 sliders max)
 static const int OR_KCOL_X0_PROC = 720;
 static const int OR_KCOL_W       = 40;
 static const int OR_KCOL_GAP     = 5;
+// Drum machines: the tabs span from the sound list to the right edge; the
+// value row they cover is not needed, the slider tab shows the value.
+static const int OR_DTAB_X0   = 445;
+static const int OR_DTAB_X1   = 945;
+static const int OR_DTAB_Y    = OR_HDR_H + 4;
+static const int OR_DTAB_H    = 38;
+static const int OR_DTAB_GAP  = 4;
+static const int OR_DKNOB_X0  = 470;
+static const int OR_DKNOB_W   = 64;
+static const int OR_DKNOB_PITCH = 120;
 
 // Drag tooltip — the slider labels under the column are tiny (size 1, all the
 // width there is), so while a finger is down on a slider its name + value are
@@ -93,8 +100,8 @@ static const int OR_KCOL_GAP     = 5;
 // wiped on release, and whatever it covered is redrawn.
 // Width is bounded by PROC mode: its slider column starts at 720 and the sound
 // list ends at OR_PRESET_X + 420 (435), so 270 is the widest that
-// still clears the buttons.  A drum machine's wider column puts it over the
-// sound buttons, which are redrawn when it goes.
+// still clears the buttons.  A drum machine's sliders start further left, so
+// there it sits over the sound buttons, which are redrawn when it goes.
 static const int OR_TIP_W = 270;
 static const int OR_TIP_H = 62;
 static const int OR_TIP_Y = 264;      // roughly centred on the groove (120..470)
@@ -133,6 +140,7 @@ private:
     int     _fxPage;       // which page of effects the top bar shows
     uint8_t _knob[OR_TYPE_N][OR_NKNOB];   // per-type knob values 0..8
     int     _procSel;                     // selected procedural sound (PROC type)
+    int     _drumGroup = 0;               // drum machines: which drum's sliders show
     uint8_t _procKnob[OR_PROC_N][OR_NKNOB];   // per-sound slider values 0..8
     uint8_t _synth[ORGAN_SYNTH_PARAMS];   // the SYNTH sound's settings
     bool    _synthOpen = false;           // SynthEditor has the screen
@@ -144,6 +152,16 @@ private:
     }
     void sendKnob(int k);
     void drawKnobLabel(int k);
+    // Sliders on screen, by position s; k is the slider's index in the sound's
+    // settings (a drum machine shows a few of its 14 at a time).
+    int  shownKnobs() const;
+    int  knobAt(int s) const;
+    int  slotOf(int k) const;
+    int  knobX(int s) const;
+    int  knobW() const;
+    int  knobTop() const;           // top of the slider area (below the drum tabs)
+    void drawDrumTabs();
+    int  hitDrumTab(int sx, int sy) const;
     // The sliders belong to the song; swapping sound has the server save the
     // old one's and bring back the new one's last (MsgOrganSound).
     void swapOnServer();

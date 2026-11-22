@@ -250,7 +250,7 @@ int main(int argc, char** argv) {
         with(0, 4, x);
         Hit a = renderOne(CR_SD, 38, 127, x, buf, N, 0, ORGAN_DRUM_PARAMS);
         Hit b = renderOne(CR_SD, 38, 127, s4, buf2, N);
-        check(a.peak == b.peak, "all 14 at 4 = the five-slider CR78");
+        check(a.peak == b.peak, "all 22 at 4 = the five-slider CR78");
         with(5, 0, x); with(5, 8, y);
         renderOne(CR_BD, 36, 127, x, buf, N, 0, ORGAN_DRUM_PARAMS);
         renderOne(CR_BD, 36, 127, y, buf2, N, 0, ORGAN_DRUM_PARAMS);
@@ -286,6 +286,17 @@ int main(int argc, char** argv) {
         Hit hd = renderOne(CR_HH, 42, 127, s4, buf2, N);
         for (int i = 1; i < hd.len; i++) h0 += fabs(buf2[i] - buf2[i-1]);
         check(h8 / hh.peak != h0 / hd.peak, "HAT TONE changes the hat");
+        with(CR78_PERC_TUNE, 8, x);
+        renderOne(CR_LC, 64, 127, x, buf, N, 0, ORGAN_DRUM_PARAMS);
+        float c8f = zcFreq(buf, 0.01f, 0.08f);
+        renderOne(CR_LC, 64, 127, s4, buf2, N);
+        float c4f = zcFreq(buf2, 0.01f, 0.08f);
+        renderOne(CR_BD, 36, 127, x, buf, N, 0, ORGAN_DRUM_PARAMS);
+        float k8f = zcFreq(buf, 0.03f, 0.15f);
+        renderOne(CR_BD, 36, 127, s4, buf2, N);
+        float k4f = zcFreq(buf2, 0.03f, 0.15f);
+        printf("    conga %.0f -> %.0f Hz, kick %.1f -> %.1f Hz\n", c4f, c8f, k4f, k8f);
+        check(fabsf(c8f / c4f - 1.414f) < 0.06f && fabsf(k8f - k4f) < 0.5f, "PERC TUNE moves the conga, not the kick");
     }
 
     printf("Character\n");

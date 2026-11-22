@@ -20,10 +20,10 @@
 // again, bump SONG_FILE_VERSION and ask the owner whether a one-off conversion
 // of the existing songs is wanted — do not add a standing migration reader
 // unasked.  Old files are converted OFFLINE with magitrac/tools/mgt_upgrade.py (a
-// Python port of the removed readers, v14–v19 → v20); extend that tool for the
+// Python port of the removed readers, v14–v19 → v20, plus v20 → v21); extend that tool for the
 // new version instead.
 
-// ── Compact format: write (v20) ─────────────────────────────────────────────
+// ── Compact format: write (v21) ─────────────────────────────────────────────
 // Layout: header + patterns + Song::columns + tail + noteCount + notes.
 
 static inline bool songWriteCompact(File& f, const Song* song) {

@@ -203,6 +203,7 @@ void cr78Prepare(Cr78Shared& d, const int* sl, uint32_t mask, int n, int count) 
         d.tank[CR_CY] = svfCoef(CY_TANK * r, 1.8f, d.fs);
     }
     d.percDec = cr78PercDecay(v[10]);
+    d.percTune = drumTuneRatio(v[CR78_PERC_TUNE]);
     for (int i = 0; i < 3; i++) d.lvl[i] = drumLevelGain(v[11 + i]);
 
     bool nz = mask & USE_NOISE, cb = mask & CR_BIT(CR_CB), mb = mask & CR_BIT(CR_MB);
@@ -240,7 +241,7 @@ void cr78NoteOn(Cr78Voice& v, int inst, uint8_t note, uint8_t vel, const Cr78Sha
             const DrumCh& c = drumCh(inst);
             gateV = 0.5f + 0.5f * vn;
             s[1] = LIFT;
-            s[6] = c.f0 * d.tune * ((inst == CR_BD) ? d.bdTune : 1.0f);
+            s[6] = c.f0 * d.tune * ((inst == CR_BD) ? d.bdTune : d.percTune);
             s[7] = (inst == CR_BD) ? d.bdDec : c.decay * d.percDec;
             s[8] = CLICK_BLEED * ((inst == CR_BD) ? d.click : 1.0f);
             v.dur = (uint32_t)((3.0f * s[7] + 0.02f) * d.fs);

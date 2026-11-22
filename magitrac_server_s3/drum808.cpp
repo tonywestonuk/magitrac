@@ -178,7 +178,11 @@ void drumPrepare(DrumShared& d, const int* sl, uint32_t mask, int n, int count) 
     if (v[1] != d.bdTone) { d.bdTone = v[1]; d.bdLp = svfCoef(drum808KickToneHz(v[1]), Q_LPHP, d.fs); }
     d.snappy  = drum808Snappy(v[2]);
     d.ohDecMs = drum808OpenHatMs(v[3]);
-    d.tune    = drum808Tune(v[4]);
+    d.tomTune[0] = drum808Tune(v[4]);
+    d.tomTune[1] = drum808Tune(v[DRUM808_MID_TUNE]);
+    d.tomTune[2] = drum808Tune(v[DRUM808_HIGH_TUNE]);
+    d.kickTune   = drumTuneRatio(v[DRUM808_KICK_TUNE]);
+    d.snareTune  = drumTuneRatio(v[DRUM808_SNARE_TUNE]);
     if (v[5] != d.sdTone) { d.sdTone = v[5]; d.snHp = svfCoef(drum808SnareToneHz(v[5]), Q_LPHP, d.fs); }
     d.cyTone  = drum808CymbalTone(v[6]);
     if (v[7] != d.cyDec) {
@@ -249,17 +253,19 @@ void drumNoteOn(DrumVoice& v, int inst, uint8_t vel, const DrumShared& d) {
     switch (inst) {
         case DR_BD: {
             float dec = msS(d, d.bdDecMs);
-            s[1] = 48.0f;                              // frequency (Hz)
+            s[1] = 48.0f * d.kickTune;                 // frequency (Hz)
             s[6] = dec;
+            s[8] = d.kickTune;
             s[7] = powf(48.0001f / 98.0f, 1.0f / dec); // the sweep down, a sample at a time
             v.dur  = (uint32_t)(msS(d, 2) + dec);
             v.gain *= LVL_KICK * d.lvl[0];
             break;
         }
-        case DR_SD: v.dur = (uint32_t)msS(d, 76);  v.gain *= LVL * d.lvl[1]; s[2] = d.snappy; break;
+        case DR_SD: v.dur = (uint32_t)msS(d, 76);  v.gain *= LVL * d.lvl[1]; s[2] = d.snappy; s[3] = d.snareTune; break;
         case DR_LT: case DR_MT: case DR_HT: case DR_LC: case DR_MC: case DR_HC: {
             const TomCfg& c = TOMS[inst - DR_LT];
-            s[1] = (c.lo + d.tune * (c.hi - c.lo)) / d.fs;   // phase increment
+            float tn = d.tomTune[(inst - DR_LT) % 3];        // LT/LC low, MT/MC mid, HT/HC high
+            s[1] = (c.lo + tn * (c.hi - c.lo)) / d.fs;       // phase increment
             float ms = (c.noise && c.noiseMs > c.oscMs) ? c.noiseMs : c.oscMs;
             v.dur  = (uint32_t)msS(d, ms + 1);
             v.gain *= LVL_TOM * d.lvl[3];
@@ -295,13 +301,14 @@ bool drumRender(DrumVoice& v, const DrumShared& d, float* out, int n) {
     switch (v.inst) {
     case DR_BD: {
         const Lin amp = mkLin(msS(d, 2), s[6], 1.0f);
-        const float fa = msS(d, 0.11f), k = s[7], ifs = d.invFs;
+        const float fa = msS(d, 0.11f), k = s[7], ifs = d.invFs, m = s[8];
+        const float lo = 48.0f * m;
         float ph = s[0], f = s[1];
         for (int i = 0; i < n; i++, t++) {
             float ft = (float)t;
-            if (ft < fa)             f = 48.0f + 50.0f * ft / fa;
-            else if (ft < fa + 1.0f) f = 98.0f;
-            else if (f > 48.0f)      { f *= k; if (f < 48.0f) f = 48.0f; }
+            if (ft < fa)             f = lo + 50.0f * m * ft / fa;
+            else if (ft < fa + 1.0f) f = 98.0f * m;
+            else if (f > lo)         { f *= k; if (f < lo) f = lo; }
             float x = (sin2pi(ph) + 0.8f * click(d, t, s + 4)) * lin(t, amp);
             ph = wrap(ph + f * ifs);
             out[i] += softClip(0.6f * svfLp(d.bdLp, s + 2, x)) * g;
@@ -312,7 +319,7 @@ bool drumRender(DrumVoice& v, const DrumShared& d, float* out, int n) {
     case DR_SD: {
         const Lin body = mkLin(msS(d, 0.1f), msS(d, 50), 0.25f);
         const Lin nz   = mkLin(msS(d, 0.1f), msS(d, 75), s[2]);
-        const float i1 = 476.0f * d.invFs, i2 = 238.0f * d.invFs;
+        const float i1 = 476.0f * s[3] * d.invFs, i2 = 238.0f * s[3] * d.invFs;
         float p1 = s[0], p2 = s[1];
         for (int i = 0; i < n; i++, t++) {
             float tone = (sin2pi(p1) + sin2pi(p2)) * lin(t, body);

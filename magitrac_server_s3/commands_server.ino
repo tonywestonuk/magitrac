@@ -3449,6 +3449,7 @@ void handleCommand(MagiMsgType type, const uint8_t* data, int len) {
                 }
                 else if (m->op == ORGAN_OP_REVERB)    organSetReverb(m->value);
                 else if (m->op == ORGAN_OP_SYNTH)     organSetSynthParam(m->index, m->value);
+                else if (m->op == ORGAN_OP_DRUM)      organSetDrumParam(m->index, m->value);
             }
             break;
 

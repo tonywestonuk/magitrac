@@ -175,7 +175,7 @@ int main(int argc, char** argv) {
         with(0, 4, x);
         Hit h4 = renderOne(DR_SD, 100, x, buf, N, ORGAN_DRUM_PARAMS);
         Hit h5 = renderOne(DR_SD, 100, def, b2, N);
-        check(fabsf(h4.rms - h5.rms) < 1e-6f, "all 14 at 4 = the five-slider 808");
+        check(fabsf(h4.rms - h5.rms) < 1e-6f, "all 22 at 4 = the five-slider 808");
         with(5, 0, x); with(5, 8, y);
         Hit t0 = renderOne(DR_SD, 100, x, buf, N, ORGAN_DRUM_PARAMS);
         Hit t8 = renderOne(DR_SD, 100, y, b2, N, ORGAN_DRUM_PARAMS);
@@ -204,16 +204,37 @@ int main(int argc, char** argv) {
         check(fabsf(s8.rms / h4.rms - 3.98f) < 0.1f, "SNARE level 8 = +12 dB");
     }
 
-    printf("TUNE:\n");
+    printf("Tunings:\n");
     {
-        int sl[5] = { 4, 4, 4, 4, 0 };
-        renderOne(DR_HC, 100, sl, buf, N);
-        float lo = zcHz(buf, (int)(0.005f * FS), (int)(0.08f * FS));
-        sl[4] = 8;
-        renderOne(DR_HC, 100, sl, buf, N);
-        float hi = zcHz(buf, (int)(0.005f * FS), (int)(0.08f * FS));
+        auto with = [](int k, int v, int* out) { for (int i = 0; i < ORGAN_DRUM_PARAMS; i++) out[i] = 4; out[k] = v; };
+        int x[ORGAN_DRUM_PARAMS];
+        auto hz = [&](int inst, int k, int v, float a, float b) {
+            with(k, v, x);
+            if (inst == DR_SD) x[2] = 0;    // no snappy: just the two tones
+            renderOne(inst, 100, x, buf, N, ORGAN_DRUM_PARAMS);
+            return zcHz(buf, (int)(a * FS), (int)(b * FS));
+        };
+        float lo = hz(DR_HC, DRUM808_HIGH_TUNE, 0, 0.005f, 0.08f), hi = hz(DR_HC, DRUM808_HIGH_TUNE, 8, 0.005f, 0.08f);
         printf("    high conga %.0f Hz at 0, %.0f Hz at 8\n", lo, hi);
-        check(fabsf(lo - 370) < 12 && fabsf(hi - 455) < 12, "TUNE spans the drum's two pitches");
+        check(fabsf(lo - 370) < 12 && fabsf(hi - 455) < 12, "HIGH TUNE spans the high conga's two pitches");
+        float lt0 = hz(DR_LT, 4, 0, 0.005f, 0.08f), lt8 = hz(DR_LT, 4, 8, 0.005f, 0.08f);
+        float ltM = hz(DR_LT, DRUM808_MID_TUNE, 8, 0.005f, 0.08f), mt0 = hz(DR_MT, DRUM808_MID_TUNE, 0, 0.005f, 0.08f);
+        float mt8 = hz(DR_MT, DRUM808_MID_TUNE, 8, 0.005f, 0.08f), mtL = hz(DR_MT, 4, 8, 0.005f, 0.08f);
+        printf("    low tom %.0f / %.0f Hz, mid tom %.0f / %.0f Hz\n", lt0, lt8, mt0, mt8);
+        check(lt8 > lt0 * 1.15f && mt8 > mt0 * 1.2f, "LOW and MID TUNE each move their tom");
+        check(fabsf(ltM - hz(DR_LT, 4, 4, 0.005f, 0.08f)) < 1 && fabsf(mtL - hz(DR_MT, 4, 4, 0.005f, 0.08f)) < 1,
+              "each leaves the other toms alone");
+        float k4 = hz(DR_BD, DRUM808_KICK_TUNE, 4, 0.200f, 0.290f), k8 = hz(DR_BD, DRUM808_KICK_TUNE, 8, 0.200f, 0.290f);
+        float k0 = hz(DR_BD, DRUM808_KICK_TUNE, 0, 0.200f, 0.290f);
+        printf("    kick %.0f / %.0f / %.0f Hz at 0 / 4 / 8\n", k0, k4, k8);
+        check(fabsf(k8 / k4 - 1.414f) < 0.06f && fabsf(k4 / k0 - 1.414f) < 0.06f, "KICK TUNE: ±6 semitones");
+        float s4 = hz(DR_SD, DRUM808_SNARE_TUNE, 4, 0.002f, 0.045f), s8 = hz(DR_SD, DRUM808_SNARE_TUNE, 8, 0.002f, 0.045f);
+        printf("    snare %.0f / %.0f Hz at 4 / 8\n", s4, s8);
+        check(fabsf(s8 / s4 - 1.414f) < 0.06f, "SNARE TUNE: up 6 semitones at 8");
+        Hit a = renderOne(DR_BD, 100, def, buf, N);
+        with(0, 4, x);
+        Hit b = renderOne(DR_BD, 100, x, buf, N, ORGAN_DRUM_PARAMS);
+        check(a.rms == b.rms, "all at 4 = the kick as before");
     }
 
     printf("Open hat choked by a closed hat:\n");
