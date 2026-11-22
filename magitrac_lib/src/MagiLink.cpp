@@ -75,6 +75,7 @@ struct MagiLink::Impl {
     TaskHandle_t      task       = nullptr;
     SemaphoreHandle_t mutex      = nullptr;   // binary semaphore (any task can give)
     volatile TaskHandle_t txHolder = nullptr; // current owner of mutex, if any
+    portMUX_TYPE      targetMux  = portMUX_INITIALIZER_UNLOCKED;   // MagiLink::_peerV4/_peerPort
 };
 
 // One global per binary.
@@ -107,19 +108,23 @@ void MagiLink::beginConnect(uint16_t port, IPAddress peer) {
         xSemaphoreGive(_impl->mutex);
     }
     if (_impl->task) {
-        // Already started — the worker keeps the peer it was given first.
-        // Say so when the caller asked for a different one; otherwise its
-        // own "beginConnect X" log reads as if the link had moved.
-        if (_role != Role::Connect || port != _port || !(peer == _peer)) {
-            Serial.printf("[LINK-CON] beginConnect(%s:%u) IGNORED — link already started for %s:%u\n",
-                          peer.toString().c_str(), (unsigned)port,
-                          _peer.toString().c_str(), (unsigned)_port);
-        }
+        if (_role != Role::Connect) return;
+        IPAddress oldIp; uint16_t oldPort;
+        _target(oldIp, oldPort);
+        if (port == oldPort && peer == oldIp) return;
+        Serial.printf("[LINK-CON] retarget %s:%u -> %s:%u\n",
+                      oldIp.toString().c_str(), (unsigned)oldPort,
+                      peer.toString().c_str(), (unsigned)port);
+        portENTER_CRITICAL(&_impl->targetMux);
+        _peerV4 = (uint32_t)peer; _peerPort = port;
+        portEXIT_CRITICAL(&_impl->targetMux);
+        _retarget = true;
         return;
     }
     _role = Role::Connect;
     _port = port;
-    _peer = peer;
+    _peerV4 = (uint32_t)peer;
+    _peerPort = port;
     if (xTaskCreate(&MagiLink::_trampoline, "magilink_con",
                     LINK_TASK_STACK, this, LINK_TASK_PRIO, &_impl->task) != pdPASS) {
         _impl->task = nullptr;
@@ -307,6 +312,13 @@ void MagiLink::_runAcceptLoop() {
     }
 }
 
+void MagiLink::_target(IPAddress& ip, uint16_t& port) {
+    portENTER_CRITICAL(&_impl->targetMux);
+    uint32_t v4 = _peerV4; port = _peerPort;
+    portEXIT_CRITICAL(&_impl->targetMux);
+    ip = IPAddress(v4);
+}
+
 void MagiLink::_runConnectLoop() {
     while (true) {
         // Wait until WiFi STA is associated.  Auto-reconnect alone isn't
@@ -339,11 +351,15 @@ void MagiLink::_runConnectLoop() {
         }
 
         // Try to connect (retry indefinitely).
+        IPAddress peerIp; uint16_t peerPort;
+        _retarget = false;
+        _target(peerIp, peerPort);
         Serial.printf("[LINK-CON] connecting to %s:%u\n",
-                      _peer.toString().c_str(), (unsigned)_port);
+                      peerIp.toString().c_str(), (unsigned)peerPort);
         uint32_t connectStartMs = millis();
-        while (!_impl->peer.connect(_peer, _port, 5000)) {
+        while (!_impl->peer.connect(peerIp, peerPort, 5000)) {
             vTaskDelay(pdMS_TO_TICKS(CONNECT_RETRY_MS));
+            if (_retarget) break;   // a new address: start again there
             // If WiFi dropped while we were retrying, jump back to outer
             // wait-for-association loop.
             if (WiFi.status() != WL_CONNECTED) break;
@@ -391,6 +407,15 @@ void MagiLink::_runConnectLoop() {
             if (WiFi.status() != WL_CONNECTED) {
                 Serial.println("[LINK-CON] WiFi disassociated");
                 break;
+            }
+            if (_retarget) {
+                IPAddress ip; uint16_t port;
+                _target(ip, port);
+                if (!(ip == peerIp) || port != peerPort) {
+                    Serial.println("[LINK-CON] server moved — dropping the old connection");
+                    break;
+                }
+                _retarget = false;
             }
             acquireMutex();
             if (_pumpMessage()) {

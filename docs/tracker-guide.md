@@ -13,7 +13,8 @@ For what the cells and cues *mean* musically, see the
 Top to bottom:
 
 - **Header** — "MENU" button, clock, connection status
-  ("Connecting…"/"Connected"), battery.
+  ("Searching…" until the server's beacon is heard, then
+  "Connecting…"/"Connected"), battery.
 - **Column headers** — three columns visible at a time. Column 0 is
   labelled **MIDI IN**; output columns show their name (or "COLUMN n").
   Each output column has a small speaker icon — tap it to **mute/unmute**

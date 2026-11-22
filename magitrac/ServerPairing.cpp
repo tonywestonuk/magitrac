@@ -271,10 +271,8 @@ void ServerPairing::_tryAutoConnect() {
 //      nothing saved, and the user can tap Confirm again.
 //   5. Server saves + reboots.  We stay up and re-join WiFi in place; the
 //      session comes back via MagiLink once the server is listening again.
-//      NB: MagiLink::beginConnect() is one-shot, so this only works if the
-//      link was never started (magitrac.ino starts it from the server's
-//      announce beacon) or was already aimed at the address the server
-//      comes back on.  A changed server address needs a client reboot.
+//      The link follows the server to its new address: magitrac.ino
+//      retargets it from the paired server's announce beacon.
 void ServerPairing::startPairCeremony() {
     Serial.println("[SP] entering pair mode on ch1");
     gMagiLink.holdReconnect(true);
@@ -1172,10 +1170,24 @@ void ServerPairing::_onReceive(const uint8_t* data, int len, const IPAddress& sr
         case MSG_SERVER_ANNOUNCE: {
             if (len < (int)sizeof(MsgServerAnnounce)) return;
             const MsgServerAnnounce* a = (const MsgServerAnnounce*)data;
+            // Paired: only our own server's beacon (pairing stored the MAC its
+            // pairing frames came from, the station or the softAP one).
+            if (_hasPairing && memcmp(a->staMac, _storedServerMac, 6) != 0 &&
+                               memcmp(a->apMac,  _storedServerMac, 6) != 0) {
+                static uint32_t sLastForeignLog = 0;
+                if (millis() - sLastForeignLog > 30000) {
+                    sLastForeignLog = millis();
+                    Serial.printf("[SP] ignoring beacon from another server at %s (%02X:%02X:%02X:%02X:%02X:%02X)\n",
+                                  src.toString().c_str(), a->staMac[0], a->staMac[1], a->staMac[2],
+                                  a->staMac[3], a->staMac[4], a->staMac[5]);
+                }
+                return;
+            }
             // First beacon, or address changed → record + flag
             bool changed = !_discoveredServerIPValid
                         || (_discoveredServerIP   != src)
                         || (_discoveredServerPort != a->tcpPort);
+            _lastBeaconMs           = millis() | 1;
             _discoveredServerIP     = src;
             _discoveredServerPort   = a->tcpPort;
             strncpy(_discoveredServerName, a->name, MAGI_ANNOUNCE_NAME_LEN - 1);

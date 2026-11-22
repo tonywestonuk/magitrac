@@ -300,6 +300,10 @@ public:
     // True once we've seen at least one beacon since boot.  Used by the
     // EXTERNAL_AP setup path to know when it can call beginConnect().
     bool        hasDiscoveredServerIP() const { return _discoveredServerIPValid; }
+    // Our server's beacon (every 2 s) arrived within `ms`: it is on this network.
+    bool        serverBeaconRecent(uint32_t ms = 5000) const {
+        return _lastBeaconMs && millis() - _lastBeaconMs < ms;
+    }
     IPAddress   discoveredServerIP()    const { return _discoveredServerIP; }
     uint16_t    discoveredServerPort()  const { return _discoveredServerPort; }
 
@@ -411,6 +415,7 @@ private:
     // Server discovery — captured from MSG_SERVER_ANNOUNCE UDP broadcasts.
     // Source IP comes from the datagram itself (passed by MagiUdpLink).
     bool     _discoveredServerIPValid = false;
+    volatile uint32_t _lastBeaconMs = 0;   // millis() of our server's last beacon, 0 = none yet
     IPAddress _discoveredServerIP     = IPAddress((uint32_t)0);
     uint16_t _discoveredServerPort    = 0;
     char     _discoveredServerName[MAGI_ANNOUNCE_NAME_LEN] = {};

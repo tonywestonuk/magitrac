@@ -41,6 +41,7 @@
 // #define FREQ_RESP_TEST
 #include "hal/uart_ll.h"
 #include "esp_wifi.h"
+#include "esp_mac.h"
 
 // ── Communications ───────────────────────────────────────────────────────────
 // MagiLink (TCP, accept role on MAGI_PORT) carries commands and the bulk
@@ -2056,6 +2057,15 @@ void loop() {
                 if (ssid.isEmpty()) ssid = WiFi.SSID();
                 strncpy(ann.name, ssid.c_str(), MAGI_ANNOUNCE_NAME_LEN - 1);
                 ann.name[MAGI_ANNOUNCE_NAME_LEN - 1] = '\0';
+                esp_read_mac(ann.staMac, ESP_MAC_WIFI_STA);
+                esp_read_mac(ann.apMac, ESP_MAC_WIFI_SOFTAP);
+                static bool sAnnLogged = false;
+                if (!sAnnLogged) {
+                    sAnnLogged = true;
+                    Serial.printf("[UDP] announce: sta %02X:%02X:%02X:%02X:%02X:%02X ap %02X:%02X:%02X:%02X:%02X:%02X\n",
+                                  ann.staMac[0], ann.staMac[1], ann.staMac[2], ann.staMac[3], ann.staMac[4], ann.staMac[5],
+                                  ann.apMac[0], ann.apMac[1], ann.apMac[2], ann.apMac[3], ann.apMac[4], ann.apMac[5]);
+                }
                 gAnnounceUdp.beginPacket(gBroadcastIp, MAGI_PORT);
                 gAnnounceUdp.write((const uint8_t*)&ann, sizeof(ann));
                 gAnnounceUdp.endPacket();

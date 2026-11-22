@@ -637,13 +637,14 @@ void loop() {
     }
 #endif
 
-    // ── Discovery-driven late connect (EXTERNAL_AP only) ──────────────────────
+    // ── Discovery: the link goes where our server's beacon comes from ────────
     //
     // In SERVER_AP mode beginConnect was fired at setup().  In EXTERNAL_AP
     // mode we defer until ServerPairing has seen a MSG_SERVER_ANNOUNCE
-    // beacon; this kicks gMagiLink the moment that lands.  One-shot per
-    // address — guarded by sIssuedForIp so we don't repeatedly call
-    // beginConnect against the same target.
+    // beacon; this kicks gMagiLink the moment that lands.  Either way, when
+    // the paired server's beacon later comes from another address (WiFi mode
+    // switched without a reboot), the link is retargeted there.  Once per
+    // address — sIssuedForIp.
     {
         static IPAddress sIssuedForIp((uint32_t)0);
         if (gServerPairing.hasDiscoveredServerIP()) {
@@ -673,11 +674,14 @@ void loop() {
         static char sStatusBuf[32]     = {};
         static char sLastStatusBuf[32] = {};
 
-        // Status reflects the MagiLink socket state only.
+        // Connected, or our server's beacon is being heard (it is on this
+        // network), or not even that yet.
         if (gMagiLink.isConnected()) {
             strncpy(sStatusBuf, "Connected", 31);
-        } else {
+        } else if (gServerPairing.serverBeaconRecent()) {
             strncpy(sStatusBuf, "Connecting...", 31);
+        } else {
+            strncpy(sStatusBuf, "Searching...", 31);
         }
         sStatusBuf[31] = '\0';
 

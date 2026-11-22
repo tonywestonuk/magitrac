@@ -187,9 +187,12 @@ static void freeBuffers() {
 
 static bool allocBuffers() {
     if (sBuffersUp) return true;
-    vReal     = (float*)  malloc(SAMPLES_PER_READ * sizeof(float));
-    monoBuf   = (float*)  malloc(SAMPLES_PER_READ * sizeof(float));
-    stereoBuf = (int16_t*)malloc(SAMPLES_PER_READ * 2 * sizeof(int16_t));
+    // PSRAM: these stay up for as long as an audio-reactive light effect is
+    // selected (after STOP too), and 12 KB of internal RAM is what the AI
+    // request's TLS was then short of.  The codec read is a CPU copy.
+    vReal     = (float*)  heap_caps_malloc(SAMPLES_PER_READ * sizeof(float), MALLOC_CAP_SPIRAM);
+    monoBuf   = (float*)  heap_caps_malloc(SAMPLES_PER_READ * sizeof(float), MALLOC_CAP_SPIRAM);
+    stereoBuf = (int16_t*)heap_caps_malloc(SAMPLES_PER_READ * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM);
     if (!vReal || !monoBuf || !stereoBuf) {
         Serial.println("[MIC] buffer alloc FAILED");
         freeBuffers();

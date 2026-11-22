@@ -28,10 +28,9 @@ public:
     // Spawns the worker task immediately; the worker waits for a local
     // STA IP before attempting connect.
     //
-    // One-shot: once the worker exists, a later call is ignored — it does
-    // NOT retarget the link, so a server that turns up at a new address is
-    // not followed until reboot.  A call that asks for a different
-    // peer/port is logged; a repeat of the same one is silent.
+    // A later call with a different peer/port retargets the running link:
+    // the next connect attempt goes there, and a connection still up to the
+    // old address is dropped.  A repeat of the same target does nothing.
     void beginConnect(uint16_t port, IPAddress peer);
 
     // True between "connection established" and "connection dropped".
@@ -109,7 +108,12 @@ public:
 private:
     Role        _role     = Role::Unconfigured;
     uint16_t    _port     = 0;
-    IPAddress   _peer;             // Connect role only
+    // Connect role: the target, set by beginConnect from any task and read
+    // by the worker before each connect attempt (guarded by Impl::targetMux).
+    uint32_t    _peerV4   = 0;
+    uint16_t    _peerPort = 0;
+    volatile bool _retarget = false;   // target changed since the worker last read it
+    void        _target(IPAddress& ip, uint16_t& port);
 
     // Opaque impl state so we don't drag WiFi.h into the public header.
     struct Impl;

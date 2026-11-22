@@ -137,6 +137,10 @@ Rules:
 // ── State shared with the task ──────────────────────────────────────────────
 
 static volatile bool     sBusy     = false;   // aiBegin .. aiRelease
+// The task's stack is in PSRAM (12 KB of internal RAM is what TLS runs short
+// of).  Such a task shouldn't delete itself: it suspends when done and the
+// loop task deletes it (reapTask) before taking the reply.
+static TaskHandle_t      sTask     = nullptr;
 static volatile bool     sFinished = false;   // the task is done (result below)
 static volatile bool     sCancel   = false;
 static volatile uint8_t  sState    = AI_ST_IDLE;
@@ -492,11 +496,22 @@ static void aiTask(void*) {
     mbedtls_platform_set_calloc_free(tlsCallocInternal, tlsFree);
     memset(sKey, 0, sizeof(sKey));
     if (sBody) { heap_caps_free(sBody); sBody = nullptr; }
-    Serial.printf("[AI] finished in %lu s: %s (%u bytes)\n",
+    Serial.printf("[AI] finished in %lu s: %s (%u bytes; internal free %u, block %u)\n",
                   (unsigned long)((millis() - sStartMs) / 1000),
-                  sOk ? "OK" : sErr, (unsigned)sReplyLen);
+                  sOk ? "OK" : sErr, (unsigned)sReplyLen,
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     sFinished = true;
-    vTaskDelete(nullptr);
+    vTaskSuspend(nullptr);
+    for (;;) vTaskDelay(portMAX_DELAY);
+}
+
+static bool reapTask() {
+    if (!sTask) return true;
+    if (eTaskGetState(sTask) != eSuspended) return false;   // still on its way out
+    vTaskDeleteWithCaps(sTask);
+    sTask = nullptr;
+    return true;
 }
 
 // ── Loop-task API ───────────────────────────────────────────────────────────
@@ -535,7 +550,9 @@ bool aiBegin(const Song* current, const char* prompt, char* err, size_t errLen,
     sState    = AI_ST_SENDING;
     sStartMs  = millis();
     sBusy     = true;
-    if (xTaskCreatePinnedToCore(aiTask, "ai", AI_STACK, nullptr, 1, nullptr, 0) != pdPASS) {
+    if (xTaskCreatePinnedToCoreWithCaps(aiTask, "ai", AI_STACK, nullptr, 1, &sTask, 0,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        sTask = nullptr;
         sBusy = false;
         heap_caps_free(sBody);  sBody = nullptr;
         heap_caps_free(sReply); sReply = nullptr;
@@ -554,7 +571,7 @@ uint32_t aiBytes()  { return (uint32_t)sReplyLen; }
 uint32_t aiSeconds(){ return sBusy ? (millis() - sStartMs) / 1000 : 0; }
 
 bool aiTakeReply(bool& ok, const char*& reply, size_t& len, char* err, size_t errLen) {
-    if (!sBusy || !sFinished) return false;
+    if (!sBusy || !sFinished || !reapTask()) return false;
     ok    = sOk;
     reply = sReply;
     len   = sReplyLen;
@@ -563,7 +580,7 @@ bool aiTakeReply(bool& ok, const char*& reply, size_t& len, char* err, size_t er
 }
 
 void aiRelease() {
-    if (!sBusy || !sFinished) return;
+    if (!sBusy || !sFinished || !reapTask()) return;
     if (sReply) { heap_caps_free(sReply); sReply = nullptr; }
     sReplyLen = 0;
     sState    = AI_ST_IDLE;

@@ -131,7 +131,9 @@ per-channel cache (init `0xFF` to force first send).
   end fails with only a log line — check the count when adding a handler.
 - **MagiUdpLink** — loss-tolerant updates to the client: sequencer position,
   preview row, MIDI note-in.  The `MSG_SERVER_ANNOUNCE` discovery beacon
-  goes out over UDP too.  No ACK, no retry.
+  goes out over UDP too (every 2 s, carrying both the server's MACs: a paired
+  client follows only its own server's beacon, and retargets its link to
+  wherever that beacon comes from).  No ACK, no retry.
 - **ESP-NOW** (`MagiCommsEspNow`) — the pairing ceremony and the PixelPost
   light broadcasts **only**.
 - **Network** — normally the server hosts its own hidden softAP at a fixed

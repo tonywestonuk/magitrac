@@ -366,15 +366,20 @@ struct MsgDisconnect {
 
 // UDP server presence beacon.  Broadcast by the magitrac server every ~2 s
 // to UDP MAGI_PORT.  Receivers discover the server's IP from the source
-// address of the datagram — payload carries only the TCP port + a friendly
-// name (typically the SSID or "magitrac-srv").  This is a UDP-only message;
-// it does NOT use MagiLink's {id, length} TCP framing — the UDP datagram
-// boundary is the framing.  Total wire size: 19 bytes.
+// address of the datagram — payload carries the TCP port, a friendly name
+// (typically the SSID or "magitrac-srv") and the server's two MAC addresses,
+// so a paired client follows only its own server's beacons (an identity
+// check, not security: pairing stored whichever of the two the server's
+// pairing frames came from).  This is a UDP-only message; it does NOT use
+// MagiLink's {id, length} TCP framing — the UDP datagram boundary is the
+// framing.
 #define MAGI_ANNOUNCE_NAME_LEN 16
 struct MsgServerAnnounce {
     MagiMsgType type;                              // MSG_SERVER_ANNOUNCE
     uint16_t    tcpPort;                           // typically MAGI_PORT
     char        name[MAGI_ANNOUNCE_NAME_LEN];      // null-terminated friendly name
+    uint8_t     staMac[6];                         // the server's station MAC
+    uint8_t     apMac[6];                          // and its softAP MAC
 };
 
 // ── Fire-and-forget playback controls (MagiLink) ──────────────────────────
