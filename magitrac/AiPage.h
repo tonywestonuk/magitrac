@@ -53,8 +53,11 @@ private:
     uint32_t _waitMs    = 0;
     MsgAiStatus _st     = {};          // last status from the server
     char     _note[64]  = {};          // a client-side message (not connected...)
+    bool     _popup     = false;       // Claude's note is up over the page (a tap closes it)
 
     static char sPrompt[AI_PROMPT_LEN];
+    static char sNoteShown[AI_TEXT_LEN];   // the last note popped up: each result pops up once,
+                                           // also when it landed while this page was closed
 
     bool busy() const {
         return _st.state == AI_ST_SENDING || _st.state == AI_ST_THINKING ||
@@ -65,6 +68,7 @@ private:
     void drawPrompt();
     void drawStatus();
     void drawButtons();
+    void drawPopup();
     void startTyping(int sx, int sy);
     void stopTyping();
     void typeKey(int k);

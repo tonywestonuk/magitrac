@@ -11,7 +11,7 @@
 // PSRAM play as up to 4 polyphonic RAM voices mixed on top (see below).
 //
 // WAVs are 16-bit PCM, mono or stereo, 8–48 kHz; linear-interp resampled to
-// the codec's fixed 32 kHz (mono is duplicated to L+R).
+// the codec's rate (AUDIO_CODEC_RATE_HZ) (mono is duplicated to L+R).
 //
 // Codec is shared full-duplex with mic_spectrum — no mutex needed, both
 // directions stream concurrently on the same I²S peripheral.

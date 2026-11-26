@@ -25,6 +25,11 @@ static const int CD_YES_X   = CD_BOX_X + 80;    // = 210
 static const int CD_YES_W   = 200;
 static const int CD_NO_X    = CD_BOX_X + 420;   // = 550
 static const int CD_NO_W    = 200;
+// With CANCEL: three 180px buttons.
+static const int CD_W3      = 180;
+static const int CD_YES3_X  = CD_BOX_X + 40;    // = 170
+static const int CD_NO3_X   = CD_BOX_X + 260;   // = 390
+static const int CD_CAN3_X  = CD_BOX_X + 480;   // = 610
 
 class ConfirmDialog {
 public:
@@ -33,16 +38,17 @@ public:
     // Show dialog with a short message (keep it under ~28 chars for textSize 3).
     // If a finger is still on the glass when this is called (e.g. opened from
     // a long-press), that finger's lift is swallowed — only a fresh tap can
-    // answer the dialog.
-    void open(const char* message);
+    // answer the dialog.  withCancel adds a CANCEL button (YES / NO / CANCEL).
+    void open(const char* message, bool withCancel = false);
 
     bool isOpen()     const { return _open; }
     bool confirmed()  const { return _confirmed; }
+    bool cancelled()  const { return _cancelled; }   // CANCEL (neither YES nor NO)
 
     // Full draw of the dialog overlay — call once after open().
     void draw();
 
-    // Poll touch.  Returns true when YES or NO pressed.
+    // Poll touch.  Returns true when YES, NO or CANCEL pressed.
     bool poll();
 
 private:
@@ -52,10 +58,13 @@ private:
     char _message[64];
     bool _open;
     bool _confirmed;
+    bool _cancelled;
+    bool _withCancel;
     bool _wasDown;
     bool _swallowLift;   // ignore the first lift: it belongs to the opening press
 
     bool hitYes(int sx, int sy) const;
     bool hitNo (int sx, int sy) const;
+    bool hitCancel(int sx, int sy) const;
     void rawToScreen(int rx, int ry, int& sx, int& sy) const;
 };

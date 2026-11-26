@@ -41,6 +41,22 @@ static inline bool organVoiceIsDrums(uint8_t voice) {
     return p == ORGAN_PROC_808 || p == ORGAN_PROC_CR78;
 }
 
+#define DRUM_MIDI_CHANNEL 10   // GM percussion (1-based)
+
+// The song's drum columns: GM channel 10, plus the ORGAN columns while the
+// organ is a drum machine (808, CR78) — they play the same GM drum map.  New
+// drum parts go to the organ then (songDrumChannel).
+static inline bool songOrganIsDrums(const Song& s) {
+    return (s.organ.flags & 1) && organVoiceIsDrums(s.organ.voice);
+}
+static inline bool isDrumColumn(const Song& s, int c) {
+    uint8_t ch = s.columns[c].midiChannel;
+    return ch == DRUM_MIDI_CHANNEL || (ch == ORGAN_CHANNEL && songOrganIsDrums(s));
+}
+static inline uint8_t songDrumChannel(const Song& s) {
+    return songOrganIsDrums(s) ? ORGAN_CHANNEL : DRUM_MIDI_CHANNEL;
+}
+
 // ── 808 — its five sliders (0..8), for the engine and the organ page ─────────
 // io-808's knobs at its defaults sit at slider 4.
 static inline float drum808KickDecayMs(int v) { return 50.0f + 62.5f * (float)v; }   // 50 .. 550 ms

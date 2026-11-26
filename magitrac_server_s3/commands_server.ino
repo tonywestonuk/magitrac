@@ -220,6 +220,10 @@ bool     srvBufOk         = false;
 static uint8_t* srvLoadScratch = nullptr;           // sizeof(Song) staging, see commandsInit
 static uint8_t* srvPushScratch = nullptr;           // sizeof(Song) staging for full-song pushes
 static char     srvActiveName[SRV_FNAME_MAX] = {};  // filename (with .mgt)
+// The active song has changes its file doesn't (an untitled song: any change).
+// Edits set it; a load, a new song or an explicit save clears it.  Sent with
+// every song push so the client's "save changes?" knows.
+static bool     srvActiveDirty = false;
 bool     srvHasActive     = false;
 
 #define SRV_RESTORE_TMP "/songs/_restore.tmp"       // restore upload lands here, then renames
@@ -327,6 +331,7 @@ static char              sAiPrompt[AI_PROMPT_LEN];
 static uint8_t           sAiMaxBank = 127, sAiMaxProg = 127;   // the client's MIDI range for this request
 static uint8_t*          sAiUndo            = nullptr;   // PSRAM: header + the Song the last result replaced
 static bool              sAiUndoValid       = false;     // cleared by any load / new song
+static bool              sAiUndoDirty       = false;     // srvActiveDirty of the song kept for UNDO
 static uint8_t           sAiOutcome         = AI_ST_IDLE;  // last DONE / FAILED / UNDONE, for a page opening
 static char              sAiOutcomeText[AI_TEXT_LEN] = {};
 static uint8_t           sAiSentState       = 0xFF;
@@ -487,6 +492,8 @@ static void sdPowerCycle() {
     delay(100);           // Vdd ramp + card internal power-up
 }
 
+static void srvUntitledSong();
+
 void commandsInit() {
     // Active-song buffer in PSRAM (internal fallback so a bad PSRAM day
     // still boots — the wrong-board incident proved that can happen).
@@ -589,6 +596,8 @@ void commandsInit() {
                            " present but unreadable — running on defaults, file untouched");
         }
     }
+
+    if (srvBufOk) srvUntitledSong();   // boot into a blank song, as NEW leaves it
 }
 
 // Case-insensitive name compare for qsort over the fixed-width name rows.
@@ -896,8 +905,20 @@ static void commitActiveSong() {
     h->_pad[0] = h->_pad[1] = h->_pad[2] = 0;
     srvActiveBufLen     = (uint32_t)sizeof(SongFileHeader) + sizeof(Song);
     srvHasActive        = true;
+    srvActiveDirty      = false;
     gSamplePreloadDirty = true;
     sAiUndoValid        = false;   // a different song: the AI's UNDO no longer applies
+}
+
+// The blank song NEW makes and the server boots with: "Untitled", no file
+// (SAVE AS names one).  Loop task, with no song reader running (quiesced, or
+// at boot before the MIDI task starts).
+static void srvUntitledSong() {
+    Song* song = (Song*)(srvActiveBuf + sizeof(SongFileHeader));
+    initSong(song);
+    strncpy(song->name, SONG_UNTITLED_NAME, sizeof(song->name) - 1);
+    srvActiveName[0] = '\0';
+    commitActiveSong();
 }
 
 // Queue one song operation (worker task).  Never blocks: these arrive at human
@@ -958,6 +979,7 @@ void srvSetOff() {
     sequencerStop();
     srvHasActive     = false;
     srvActiveName[0] = '\0';
+    srvActiveDirty   = false;
     sendNoSongToClient();
 }
 
@@ -1478,6 +1500,7 @@ static void applySongPatch(const MsgSetSongData* msg) {
     uint32_t start = SRV_HDR_SIZE + msg->offset;
     if (start + msg->dataLen > srvActiveBufLen) return;
     memcpy(srvActiveBuf + start, msg->data, msg->dataLen);
+    srvActiveDirty = true;
 
     // If bpm was touched, update the live sequencer BPM immediately
     const Song* s = reinterpret_cast<const Song*>(srvActiveBuf + SRV_HDR_SIZE);
@@ -1951,11 +1974,12 @@ void onMagiLinkFileSaveBody(const uint8_t* msg, size_t len, void* /*ctx*/) {
 // and SdLock second, so a send made under SdLock can deadlock against it.
 // Nor from a link callback that still holds the dispatcher's mutex (the
 // release below would drop that hold early).
-static void sendSaveResult(const char* name, bool isAutosave, bool ok) {
+static void sendSaveResult(const char* name, bool isAutosave, bool ok, bool exists = false) {
     if (!gMagiLink.isConnected()) return;
     MsgSaveResult res;
     res.ok          = ok ? 1 : 0;
     res.is_autosave = isAutosave ? 1 : 0;
+    res.exists      = exists ? 1 : 0;
     memset(res.name, 0, sizeof(res.name));
     strncpy(res.name, name, sizeof(res.name) - 1);
     gMagiLink.acquireMutex();
@@ -2120,12 +2144,12 @@ void onMagiLinkSaveBody(const uint8_t* msg, size_t len, void* /*ctx*/) {
 void onMagiLinkSaveActive(const uint8_t* msg, size_t len, void* /*ctx*/) {
     if (len < sizeof(MsgSaveActive)) return;
     const MsgSaveActive* m = (const MsgSaveActive*)msg;
-    songOpPush(OP_SAVE_ACTIVE, m->name, sizeof(m->name) - 1, m->is_autosave != 0, 0);
+    songOpPush(OP_SAVE_ACTIVE, m->name, sizeof(m->name) - 1, m->is_autosave != 0, m->replace != 0);
 }
 
 // Runs as OP_SAVE_ACTIVE.  Every way out answers the client with one
 // MsgSaveResult — ok only once the file is written and verified.
-static void finaliseSaveActive(const char* saveName, bool isAutosave) {
+static void finaliseSaveActive(const char* saveName, bool isAutosave, bool replace) {
     if (!srvHasActive) {
         Serial.println("[CMD] save-active: no active song — ignoring");
         sendSaveResult(saveName, isAutosave, false);
@@ -2143,6 +2167,20 @@ static void finaliseSaveActive(const char* saveName, bool isAutosave) {
     const char* dir = isAutosave ? SRV_AUTOSAVE_DIR : SRV_SONGS_DIR;
     char path[48];
     snprintf(path, sizeof(path), "%s/%s.mgt", dir, saveName);
+    if (!isAutosave && !replace) {
+        // A SAVE AS onto another song's name: refuse, so the client can ask
+        // before replacing it.  The song's own file is just a save.
+        char fn[SRV_FNAME_MAX + 8];
+        snprintf(fn, sizeof(fn), "%s.mgt", saveName);
+        bool taken;
+        { SdLock _; taken = strcasecmp(fn, srvActiveName) != 0 && SD.exists(path); }
+        if (taken) {
+            Serial.printf("[CMD] save-active: '%s' exists - asking the client\n", path);
+            crashSetPhase(CP_IDLE);
+            sendSaveResult(saveName, false, false, true);
+            return;
+        }
+    }
     Song* song = (Song*)(srvActiveBuf + sizeof(SongFileHeader));
     bool saved;
     {
@@ -2163,6 +2201,7 @@ static void finaliseSaveActive(const char* saveName, bool isAutosave) {
         Serial.printf("[CMD] save-active: verify failed '%s'\n", path);
     } else if (!isAutosave) {
         snprintf(srvActiveName, sizeof(srvActiveName), "%s.mgt", saveName);
+        srvActiveDirty = false;
         // A name the on-screen list doesn't have yet is a new file.
         bool listed = false;
         for (int i = 0; i < numSongs && !listed; i++)
@@ -2175,7 +2214,8 @@ static void finaliseSaveActive(const char* saveName, bool isAutosave) {
 
 // ── New-song: client → server ────────────────────────────────────────────
 // Server runs initSong() on its in-memory copy so it matches the
-// freshly-wiped client copy.  No bytes streamed.
+// freshly-wiped client copy.  No bytes streamed, and no file: the song is
+// "Untitled" with no active file name until a SAVE AS names it.
 
 void onMagiLinkNewSong(const uint8_t* msg, size_t len, void* /*ctx*/) {
     if (len < sizeof(MsgNewSong)) return;
@@ -2196,11 +2236,7 @@ static void finaliseNewSong() {
     }
     Serial.printf("[STOPSRC] finaliseNewSong t=%lu\n", millis());
     quiesceSongReaders();
-    // initSong() the Song body, then commit it behind a fresh SongFileHeader.
-    Song* song = (Song*)(srvActiveBuf + sizeof(SongFileHeader));
-    initSong(song);
-    srvActiveName[0] = '\0';
-    commitActiveSong();
+    srvUntitledSong();
     sequencerReset();
     Serial.println("[CMD] new-song: server memory wiped");
 }
@@ -2233,6 +2269,7 @@ static void finaliseMagiLinkSongSave() {
             SdLock _;
             saved = writeSongVerified(path, song);
         }
+        srvActiveDirty = !saved;
         if (saved) {
             snprintf(srvActiveName, sizeof(srvActiveName), "%s.mgt", sMagiSaveName);
             sSongListDirty = true;
@@ -2241,6 +2278,7 @@ static void finaliseMagiLinkSongSave() {
         }
         sendSaveResult(sMagiSaveName, false, saved);   // SdLock released above
     } else {
+        srvActiveDirty = true;     // a structural edit, sent whole
         Serial.println("[CMD] save: in-memory push (no SD write)");
     }
     Serial.printf("[STOPSRC] finaliseMagiLinkSongSave name='%s' t=%lu\n",
@@ -2575,6 +2613,7 @@ static void sendActiveSongToClient() {
     // The file this song is (with .mgt); empty for a song with no file yet.
     memset(hdr.name, 0, sizeof(hdr.name));
     strncpy(hdr.name, srvActiveName, sizeof(hdr.name) - 1);
+    hdr.dirty = srvActiveDirty ? 1 : 0;
     bool ok = gMagiLink.send(&hdr, sizeof(hdr));
 
     // Reuse the shared streaming body buffer; flip its id since backup may
@@ -2618,6 +2657,7 @@ static void applyQueuedNoteSet(uint8_t slot) {
     // that is outside the grid rather than store it.
     if (m.pattern >= song->numPatterns || m.pattern >= MAX_PATTERNS ||
         m.row >= MAX_ROWS || m.col >= MAX_COLUMNS) return;
+    srvActiveDirty = true;
     // Always passed on — NoteGrid::set clears internally when *all* fields
     // are empty, but persists attr-only / vel-only rows.
     sequencerApplyNoteSet(m.pattern, m.row, m.col,
@@ -2707,7 +2747,7 @@ static void runSongOp(uint8_t slot) {
         break;
 
     case OP_SAVE_ACTIVE:
-        finaliseSaveActive(op.name, op.a != 0);
+        finaliseSaveActive(op.name, op.a != 0, op.b != 0);
         break;
 
     case OP_NEW_SONG:
@@ -2810,11 +2850,15 @@ static void aiFinish(uint8_t state, const char* text) {
 // Replace the active song wholesale (the AI's answer, or UNDO putting the
 // old one back) and tell the client to pull it.  The link mutex is held over
 // the copy so a song patch arriving on the worker can't land half-way.
-static void aiReplaceActive(const Song* s) {
+// `dirty`: whether the song put in has changes its file doesn't (an AI result
+// does; UNDO puts back what the replaced song had).  Set before the client is
+// told to pull it, so the pull carries it.
+static void aiReplaceActive(const Song* s, bool dirty) {
     quiesceSongReaders();
     gMagiLink.acquireMutex();
     memcpy(srvActiveBuf + sizeof(SongFileHeader), s, sizeof(Song));
     commitActiveSong();
+    srvActiveDirty = dirty;
     gMagiLink.releaseMutex();
     sequencerReset();
     sequencerSendPatchesNow();
@@ -2867,7 +2911,7 @@ static void aiTick() {
         } else if (!sAiUndoValid || !sAiUndo) {
             aiFinish(AI_ST_FAILED, "Nothing to undo");
         } else {
-            aiReplaceActive((const Song*)(sAiUndo + sizeof(SongFileHeader)));   // clears sAiUndoValid
+            aiReplaceActive((const Song*)(sAiUndo + sizeof(SongFileHeader)), sAiUndoDirty);   // clears sAiUndoValid
             aiFinish(AI_ST_UNDONE, "The song is back as it was");
         }
     }
@@ -2930,7 +2974,10 @@ static void aiTick() {
     aiRelease();
 
     bool canUndo = srvHasActive && sAiUndo;
-    if (canUndo) memcpy(sAiUndo, srvActiveBuf, sizeof(SongFileHeader) + sizeof(Song));
+    if (canUndo) {
+        memcpy(sAiUndo, srvActiveBuf, sizeof(SongFileHeader) + sizeof(Song));
+        sAiUndoDirty = srvActiveDirty;
+    }
     // The model is told the synths' range; anything still past it would select
     // nothing (or the wrong bank) on the performer's synths.  Channel 10 is the
     // drum kits, numbered their own way.
@@ -2954,7 +3001,7 @@ static void aiTick() {
             cs.program = first.program;
         }
     }
-    aiReplaceActive(fresh);
+    aiReplaceActive(fresh, true);
     sAiUndoValid = canUndo;
     heap_caps_free(fresh);
     if (blank) heap_caps_free(blank);
@@ -2968,8 +3015,30 @@ static void aiTick() {
 // A client swapped organ sound and wants its settings.
 static volatile bool sOrganSoundReply = false;
 
+// Debug: a 'D' on the USB serial prints the active song in its text form (the
+// one the AI reads), plus the settings that form leaves out — to rebuild the
+// song in a host test.  Runs on the loop task, so no song op is mid-way.
+static void serialSongDumpTick() {
+    if (!Serial.available()) return;
+    int c = Serial.read();
+    if (c != 'D' || !srvHasActive || !srvActiveBuf) return;
+    const Song* song = (const Song*)(srvActiveBuf + sizeof(SongFileHeader));
+    const size_t cap = 160 * 1024;
+    TextBuf t = { (char*)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM), cap, 0, false };
+    if (!t.p) { Serial.println("[DUMP] out of memory"); return; }
+    t.p[0] = '\0';
+    bool ok = songToText(song, t) && !t.overflow;
+    Serial.printf("[DUMP] begin midiInChannel=%u midiInNoteMin=%u midiInNoteMax=%u flags=%u transposeChMask=%u speed=%u\n",
+                  song->midiInChannel, song->midiInNoteMin, song->midiInNoteMax, song->flags,
+                  (unsigned)song->transposeChMask, song->speed);
+    Serial.write((const uint8_t*)t.p, t.len);
+    Serial.printf("\n[DUMP] end%s\n", ok ? "" : " (TRUNCATED)");
+    heap_caps_free(t.p);
+}
+
 void commandsTick() {
     aiTick();
+    serialSongDumpTick();
 
     organStoreTick(sequencerIsRunning());
     if (sOrganSoundReply) {
@@ -3566,7 +3635,7 @@ void handleCommand(MagiMsgType type, const uint8_t* data, int len) {
             if (len < (int)sizeof(MsgPreviewStart)) return;
             {
                 const MsgPreviewStart* p = (const MsgPreviewStart*)data;
-                sequencerStartPreview(p->pattern, p->col);
+                sequencerStartPreview(p->pattern, p->col, p->rowMs, p->flags);
             }
             break;
 

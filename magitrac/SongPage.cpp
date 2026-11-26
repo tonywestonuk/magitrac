@@ -1,19 +1,12 @@
 #include "SongPage.h"
 #include "ServerPairing.h"
-#include "Autosave.h"
+#include "SongDoc.h"
 #include <Arduino.h>
 #include <string.h>
 #include <stdio.h>
 
-// Size passed to the name keyboard (it counts the terminator): song names are
-// typed up to 8 characters — well inside what a song-list entry carries whole
-// (SL_NAME_LEN - 5, see startServerLoad()).
-static const uint8_t SONG_NAME_INPUT_MAX = 9;
-
-// Header-bar banners.  SAVE FAILED: the save never left (sendSaveActive()
-// false), or the server answered that it could not write it.  NOT CONNECTED:
-// a load was asked for with no link, or the link dropped while it was awaited.
-static const char* const SAVE_FAILED_TITLE   = "SAVE FAILED";
+// Header-bar banner: a load was asked for with no link, or the link dropped
+// while it was awaited.  (A failed save shows the guard's failText().)
 static const char* const NOT_CONNECTED_TITLE = "NOT CONNECTED";
 
 // File stem ("<name>", no ".mgt") of the song push the server last completed;
@@ -33,8 +26,8 @@ SongPage::SongPage(EPD_PainterAdafruit& display, GT911_Lite& touch, Song& song)
     : _d(display)
     , _touch(touch)
     , _song(song)
-    , _keyboard(display, touch)
     , _dialog(display, touch)
+    , _guard(display, touch, song, &SongPage::guardBackdrop, this)
     , _browser(display, touch)
     , _state(State::NOT_CONNECTED)
     , _wasDown(false)
@@ -42,8 +35,6 @@ SongPage::SongPage(EPD_PainterAdafruit& display, GT911_Lite& touch, Song& song)
     , _srvListDrawn(false)
 {
     _loadedFilename[0]       = '\0';
-    _srvLoadedName[0]        = '\0';
-    _pendingSaveName[0]      = '\0';
     _srvPendingDeleteName[0] = '\0';
     _srvRequestedName[0]     = '\0';
 }
@@ -69,7 +60,7 @@ void SongPage::open() {
         _state = State::SERVER_BROWSE;
         _browser.open();
         _browser.setTitle("SERVER");
-        _browser.setLoadedName(_srvLoadedName);
+        _browser.setLoadedName(songOpenedFile());
         _browser.clearItems();
         _browser.setStatusText("Loading...");
     } else {
@@ -86,14 +77,10 @@ void SongPage::draw() {
         case State::SERVER_BROWSE:
             _browser.draw();
             break;
-        case State::SAVING_AS_SRV:
-        case State::NAMING_NEW:
-            _browser.draw();
-            _keyboard.draw();
+        case State::GUARD:
+            _guard.draw();
             break;
         case State::CONFIRM_DELETE_SRV:
-        case State::CONFIRM_SAVE_LOAD:
-        case State::CONFIRM_NEW_EXISTS:
             _browser.draw();
             _dialog.draw();
             break;
@@ -139,9 +126,7 @@ SongPageResult SongPage::poll() {
             if (_dialog.confirmed() && _srvPendingDeleteName[0] != '\0') {
                 const char* name = _srvPendingDeleteName;
                 gServerPairing.deleteSongOnServer(name);
-                if (_srvLoadedName[0] != '\0' && strcmp(name, _srvLoadedName) == 0) {
-                    _srvLoadedName[0] = '\0';
-                }
+                if (strcasecmp(name, songOpenedFile()) == 0) songSetOpenedFile("");
                 _srvPendingDeleteName[0] = '\0';
                 restartServerList("Loading...");
             }
@@ -153,146 +138,25 @@ SongPageResult SongPage::poll() {
         return SongPageResult::NONE;
     }
 
-    // ── CONFIRM_SAVE_LOAD ─────────────────────────────────────────────────────
-    // "Save changes to X?" before loading a different server song or starting a
-    // NEW one.
-    //   YES → save the current song to the server first.
-    //   NO  → discard edits.
-    // Then proceed with the pending action (load the tapped song, or name+create
-    // a new one).
-    if (_state == State::CONFIRM_SAVE_LOAD) {
-        if (_dialog.poll()) {
-            if (_dialog.confirmed() &&
-                !gServerPairing.sendSaveActive(_srvLoadedName)) {
-                // YES, but the save never left (link down).  Keep the edits
-                // and the dirty flag, and abandon the pending load / NEW
-                // rather than replace a song that was not saved.
-                _pendingNew = false;
-                _state = State::SERVER_BROWSE;
-                _browser.setTitle(SAVE_FAILED_TITLE);
-                _d.fillScreen(COL_WHITE);
-                _browser.draw();
-                _d.paintLater();
-                return SongPageResult::NONE;
-            }
-            if (!_pendingNew && !gServerPairing.isPaired()) {
-                // NO, but the link has gone: the load cannot happen, so the
-                // edits are not discarded either (startServerLoad() would only
-                // say NOT CONNECTED — say it here, before marking clean).
-                _state = State::SERVER_BROWSE;
-                showListBanner(NOT_CONNECTED_TITLE);
-                return SongPageResult::NONE;
-            }
-            markSongClean();                 // saved, or edits discarded
-            if (_pendingNew) {
-                _pendingNew = false;
-                beginNewSong();
-            } else {
-                _state = State::SERVER_BROWSE;
-                startServerLoad(_pendingLoadAbsIdx);
-            }
+    // ── GUARD — a save prompt (save changes? / name / replace / saving) ──────
+    // When it ends, carry on with what was waiting on it: a NEW or a load goes
+    // ahead once the edits are saved or let go, never after a failed save.
+    if (_state == State::GUARD) {
+        SaveGuard::Result g = _guard.poll();
+        if (g == SaveGuard::Result::BUSY) return SongPageResult::NONE;
+        After a = _after;
+        _after = After::NOTHING;
+        _state = State::SERVER_BROWSE;
+        _browser.setLoadedName(songOpenedFile());
+        if (g == SaveGuard::Result::SAVED || g == SaveGuard::Result::DISCARDED) {
+            _browser.setTitle("SERVER");
+            if (a == After::NEW) return newSongOrBanner();
+            if (a == After::LOAD) { startServerLoad(_pendingLoadAbsIdx); return SongPageResult::NONE; }
+            if (g == SaveGuard::Result::SAVED) restartServerList("Loading...");   // a new file shows
+        } else if (g == SaveGuard::Result::FAILED) {
+            _browser.setTitle(_guard.failText());
         }
-        return SongPageResult::NONE;
-    }
-
-    // ── SAVING_AS_SRV — keyboard for server save-as ───────────────────────────
-    if (_state == State::SAVING_AS_SRV) {
-        if (_keyboard.poll()) {
-            if (_keyboard.isDone() && _pendingSaveName[0] != '\0') {
-                char prevName[sizeof(_song.name)];
-                memcpy(prevName, _song.name, sizeof(prevName));
-                strncpy(_song.name, _pendingSaveName, sizeof(_song.name) - 1);
-                _song.name[sizeof(_song.name) - 1] = '\0';
-                // Patch the server's in-memory song.name to match (so the
-                // saved file carries the new display name), then ask it to
-                // write to SD.  No full-song stream needed — server already
-                // has every edit via the patch / note-set stream.
-                gServerPairing.sendSongPatch(_song, _song.name, sizeof(_song.name));
-                // "Sent" is all a true return means; the server's verdict
-                // arrives later (saveResult*, handled by the main loop, which
-                // re-marks the song dirty and calls showSaveFailed()).
-                if (gServerPairing.sendSaveActive(_pendingSaveName)) {
-                    markSongClean();
-                    setServerLoadedName(_pendingSaveName);
-                    _browser.setTitle("SERVER");
-                    // Refresh list so the newly saved file appears
-                    restartServerList("Saving...");
-                } else {
-                    // Never left (link down).  The song is still the file it
-                    // was loaded from: keep that as the SAVE / autosave target
-                    // and put its name back, so a later save cannot write the
-                    // old file under the new name.  Stays dirty; list stays.
-                    memcpy(_song.name, prevName, sizeof(prevName));
-                    gServerPairing.sendSongPatch(_song, _song.name, sizeof(_song.name));
-                    _browser.setTitle(SAVE_FAILED_TITLE);
-                }
-            }
-            _state = State::SERVER_BROWSE;
-            _d.fillScreen(COL_WHITE);
-            _browser.draw();
-            _d.paintLater();
-        }
-        return SongPageResult::NONE;
-    }
-
-    // ── NAMING_NEW — keyboard for a freshly-created song's name ────────────────
-    if (_state == State::NAMING_NEW) {
-        if (_keyboard.poll()) {
-            if (_keyboard.isDone() && _pendingSaveName[0] != '\0') {
-                // Reject a name that already exists on the server — the user
-                // must pick a different one (or cancel).
-                if (nameExistsOnServer(_pendingSaveName)) {
-                    _dialog.open("NAME EXISTS - RENAME?");
-                    _state = State::CONFIRM_NEW_EXISTS;
-                    _d.fillScreen(COL_WHITE);
-                    _browser.draw();
-                    _dialog.draw();
-                    _d.paintLater();
-                    return SongPageResult::NONE;
-                }
-                // Create a blank song with the entered name on both client and
-                // server, and persist it immediately so it appears in the list.
-                initSong(&_song);
-                strncpy(_song.name, _pendingSaveName, sizeof(_song.name) - 1);
-                _song.name[sizeof(_song.name) - 1] = '\0';
-                gServerPairing.sendNewSong();   // wipe server's in-memory copy
-                gServerPairing.sendSongPatch(_song, _song.name, sizeof(_song.name));
-                _srvAwaitingSong   = false;     // any load in flight is moot now
-                _srvReceivingShown = false;
-                if (gServerPairing.sendSaveActive(_pendingSaveName)) {
-                    markSongClean();
-                    setServerLoadedName(_pendingSaveName);
-                } else {
-                    // The save never left, so no server file has this name —
-                    // and the blank song must not keep the PREVIOUS song's
-                    // file as its SAVE / autosave target either.  Unnamed and
-                    // dirty until a SAVE AS goes through.
-                    _srvLoadedName[0] = '\0';
-                }
-                return SongPageResult::SONG_LOADED;
-            }
-            // Cancelled / empty name — abandon NEW, back to the server list.
-            _state = State::SERVER_BROWSE;
-            _d.fillScreen(COL_WHITE);
-            _browser.draw();
-            _d.paintLater();
-        }
-        return SongPageResult::NONE;
-    }
-
-    // ── CONFIRM_NEW_EXISTS — NEW name clashed an existing server song ──────────
-    //   YES → re-enter a name.   NO → abandon NEW, back to the list.
-    if (_state == State::CONFIRM_NEW_EXISTS) {
-        if (_dialog.poll()) {
-            if (_dialog.confirmed()) {
-                beginNewSong();
-            } else {
-                _state = State::SERVER_BROWSE;
-                _d.fillScreen(COL_WHITE);
-                _browser.draw();
-                _d.paintLater();
-            }
-        }
+        showBrowser();
         return SongPageResult::NONE;
     }
 
@@ -320,8 +184,9 @@ SongPageResult SongPage::poll() {
             } else if (gServerPairing.copySong(&_song)) {
                 _loadedFilename[0] = '\0';
                 // Identity is the FILE the server read, not the name field
-                // inside it (which can be blank or out of step with the file).
-                setServerLoadedName(stem[0] != '\0' ? stem : _song.name);
+                // inside it (which can be blank or out of step with the file);
+                // the server says whether it has unsaved changes.
+                songAdoptPushed();
                 _srvAwaitingSong   = false;
                 _srvReceivingShown = false;
                 gServerPairing.resetBrowse();
@@ -382,7 +247,7 @@ SongPageResult SongPage::poll() {
                 _srvListDrawn = false;            // expect the next page
                 gServerPairing.requestSongList(_srvPage);
             } else {
-                _browser.setLoadedName(_srvLoadedName);
+                _browser.setLoadedName(songOpenedFile());
                 _browser.setStatusText("");
                 _d.fillScreen(COL_WHITE);
                 _browser.draw();
@@ -411,67 +276,36 @@ SongPageResult SongPage::poll() {
             return SongPageResult::HOME;
 
         case FileBrowserEvent::NEW:
-            // Same guard as loading a different song: offer to save edits first.
-            if (songIsDirty() && _srvLoadedName[0] != '\0') {
-                _pendingNew = true;
-                char msg[48];
-                snprintf(msg, sizeof(msg), "SAVE CHANGES TO %s?", _srvLoadedName);
-                _dialog.open(msg);
-                _state = State::CONFIRM_SAVE_LOAD;
-                _d.fillScreen(COL_WHITE);
-                _browser.draw();
-                _dialog.draw();
-                _d.paintLater();
-            } else {
-                beginNewSong();
-            }
+            if (!songIsDirty()) return newSongOrBanner();
+            _after = After::NEW;
+            _state = State::GUARD;
+            _guard.askSaveChanges();
             break;
 
         case FileBrowserEvent::SAVE:
-            // Server already has every edit via the patch / note-set stream;
-            // ask it to write its own in-memory copy to SD under this name.
-            if (gServerPairing.sendSaveActive(_srvLoadedName)) {
-                markSongClean();
-                _browser.setTitle("SERVER");   // drop any earlier failure banner
-                restartServerList("Saving...");
-            } else {
-                // Never left (link down): keep the list and the dirty flag,
-                // and say so in the header bar.
-                _browser.setTitle(SAVE_FAILED_TITLE);
+            _after = After::NOTHING;
+            _state = State::GUARD;
+            _guard.save();              // a song with no file asks for a name
+            if (!_guard.isOpen()) {     // never left: the link is down
+                _state = State::SERVER_BROWSE;
+                showListBanner(_guard.failText());
             }
-            _d.fillScreen(COL_WHITE);
-            _browser.draw();
-            _d.paintLater();
             break;
 
         case FileBrowserEvent::SAVE_AS:
-            strncpy(_pendingSaveName, _song.name, sizeof(_pendingSaveName) - 1);
-            _pendingSaveName[sizeof(_pendingSaveName) - 1] = '\0';
-            _keyboard.open(_pendingSaveName, SONG_NAME_INPUT_MAX);
-            _state = State::SAVING_AS_SRV;
-            _d.fillScreen(COL_WHITE);
-            _browser.draw();
-            _keyboard.draw();
-            _d.paintLater();
+            _after = After::NOTHING;
+            _state = State::GUARD;
+            _guard.saveAs();
             break;
 
         case FileBrowserEvent::ITEM_TAP:
-            // If the current song has unsaved edits, offer to save it before
-            // replacing it with the tapped one.
-            if (songIsDirty() && _srvLoadedName[0] != '\0') {
-                _pendingNew        = false;
-                _pendingLoadAbsIdx = r.index;
-                char msg[48];
-                snprintf(msg, sizeof(msg), "SAVE CHANGES TO %s?", _srvLoadedName);
-                _dialog.open(msg);
-                _state = State::CONFIRM_SAVE_LOAD;
-                _d.fillScreen(COL_WHITE);
-                _browser.draw();
-                _dialog.draw();
-                _d.paintLater();
-            } else {
-                startServerLoad(r.index);
-            }
+            // Unsaved edits: offer to save them before the tapped song
+            // replaces them.
+            if (!songIsDirty()) { startServerLoad(r.index); break; }
+            _pendingLoadAbsIdx = r.index;
+            _after = After::LOAD;
+            _state = State::GUARD;
+            _guard.askSaveChanges();
             break;
 
         case FileBrowserEvent::ITEM_DELETE:
@@ -562,59 +396,37 @@ void SongPage::startServerLoad(int absIdx) {
 
 void SongPage::showListBanner(const char* title) {
     _browser.setTitle(title);
+    showBrowser();
+}
+
+void SongPage::showBrowser() {
     _d.fillScreen(COL_WHITE);
     _browser.draw();
     _d.paintLater();
 }
 
-// Open the keyboard to name a new song.  The blank song isn't created until a
-// non-empty name is confirmed (see the NAMING_NEW poll branch).
-void SongPage::beginNewSong() {
-    _pendingSaveName[0] = '\0';
-    _keyboard.open(_pendingSaveName, SONG_NAME_INPUT_MAX);
-    _state = State::NAMING_NEW;
-    _d.fillScreen(COL_WHITE);
-    _browser.draw();
-    _keyboard.draw();
-    _d.paintLater();
+bool SongPage::newSong() {
+    if (!gServerPairing.sendNewSong()) return false;   // server first: never out of step
+    initSong(&_song);
+    strncpy(_song.name, SONG_UNTITLED_NAME, sizeof(_song.name) - 1);   // as the server does
+    songSetOpenedFile("");          // no file until a SAVE AS names one
+    _srvAwaitingSong   = false;     // any load in flight is moot now
+    _srvReceivingShown = false;
+    markSongClean();
+    return true;
 }
 
-// True if `name` already exists in the accumulated server song list (the
-// browser holds every page fetched in SERVER_BROWSE).  Case-insensitive to
-// match the server's own filename comparison.
-bool SongPage::nameExistsOnServer(const char* name) const {
-    for (int i = 0; i < _browser.itemCount(); i++)
-        if (strcasecmp(_browser.itemName(i), name) == 0) return true;
-    return false;
+SongPageResult SongPage::newSongOrBanner() {
+    if (newSong()) return SongPageResult::SONG_LOADED;
+    showListBanner(NOT_CONNECTED_TITLE);
+    return SongPageResult::NONE;
+}
+
+void SongPage::guardBackdrop(void* ctx) {
+    static_cast<SongPage*>(ctx)->_browser.draw();
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-
-void SongPage::setServerLoadedName(const char* name) {
-    if (name && name[0]) {
-        strncpy(_srvLoadedName, name, sizeof(_srvLoadedName) - 1);
-        _srvLoadedName[sizeof(_srvLoadedName) - 1] = '\0';
-    } else {
-        _srvLoadedName[0] = '\0';
-    }
-}
-
-void SongPage::adoptPushedSongName() {
-    char stem[SRV_NAME_MAX];
-    pushedSongStem(stem, sizeof(stem));
-    setServerLoadedName(stem[0] != '\0' ? stem : _song.name);
-}
-
-void SongPage::showSaveFailed() {
-    _browser.setTitle(SAVE_FAILED_TITLE);
-    // Under a keyboard / dialog (or the not-connected notice) the banner
-    // waits for the next browser draw.
-    if (_state == State::SERVER_BROWSE) {
-        _d.fillScreen(COL_WHITE);
-        _browser.draw();
-        _d.paintLater();
-    }
-}
 
 void SongPage::rawToScreen(int rx, int ry, int& sx, int& sy) const {
     sx = ry;

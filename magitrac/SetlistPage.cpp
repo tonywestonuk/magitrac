@@ -1,5 +1,6 @@
 #include "SetlistPage.h"
 #include "UIHelpers.h"
+#include "SongDoc.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -63,6 +64,7 @@ SetlistPage::SetlistPage(EPD_PainterAdafruit& display, GT911_Lite& touch, Song& 
     , _song(song)
     , _keyboard(display, touch)
     , _dialog(display, touch)
+    , _guard(display, touch, song, &SetlistPage::guardBackdrop, this)
     , _msView(display)
     , _pickView(display)
     , _state(State::LIST)
@@ -160,6 +162,7 @@ void SetlistPage::draw() {
         case State::KBD_NOTES:     _keyboard.draw(); break;
         case State::PICK_FILE_SRV: drawPickChrome("PICK SONG (SERVER)"); _pickView.redraw(); break;
         case State::CONFIRM_DELETE: drawEdit(); _dialog.draw(); break;
+        case State::GUARD:         _guard.draw(); break;
     }
 }
 
@@ -222,6 +225,7 @@ SetlistResult SetlistPage::poll() {
         case State::NOT_CONNECTED: return pollNotConnected();
         case State::LIST:          return pollList();
         case State::INFO:          return pollInfo();
+        case State::GUARD:         return pollGuard();
         case State::WAITING_SONG:  return pollWaitingSong();
         case State::MASTER_SELECT: return pollMasterSelect();
         case State::EDIT:          (void)pollEdit(); return SetlistResult::NONE;
@@ -696,44 +700,80 @@ SetlistResult SetlistPage::pollInfo() {
     }
 
     if (hitInfoOk(sx, sy)) {
-        const MasterEntry* m = resolveRow(_selectedIdx);
-        if (!m) return SetlistResult::NONE;                // name not in catalog — greyed
-
-        // No file attached → title-only (manual-play song / break): return to
-        // Performance with just the title.  The caller drops to OFF / No Song
-        // for this result — it sends sendSetOff() and clears the local song.
-        if (m->file[0] == '\0') {
-            _loadedFilename[0] = '\0';
-            strncpy(_loadedDisplayName, _list.names[_selectedIdx], sizeof(_loadedDisplayName) - 1);
-            _loadedDisplayName[sizeof(_loadedDisplayName) - 1] = '\0';
-            return SetlistResult::TITLE_ONLY;
-        }
-        if (_selectedMissing) return SetlistResult::NONE;  // file missing — greyed
-
-        char bare[SETLIST_FILE_LEN];
-        strncpy(bare, m->file, sizeof(bare) - 1);
-        bare[sizeof(bare) - 1] = '\0';
-        int blen = (int)strlen(bare);
-        if (blen > 4 && bare[blen - 4] == '.' &&
-            (bare[blen - 3] == 'm' || bare[blen - 3] == 'M')) bare[blen - 4] = '\0';
-
-        strncpy(_pendingFile, m->file, sizeof(_pendingFile) - 1);
-        _pendingFile[sizeof(_pendingFile) - 1] = '\0';
-        strncpy(_pendingName, _list.names[_selectedIdx], sizeof(_pendingName) - 1);
-        _pendingName[sizeof(_pendingName) - 1] = '\0';
-
-        gServerPairing.resetBrowse();
-        _srvLoadStartMs = millis();
-        _srvLoadLate    = false;
-        _pendingRetried = false;
-        _loadFailNote[0] = '\0';
-        gServerPairing.requestSongLoadByName(bare);
-        _state = State::WAITING_SONG;
-        _d.fillScreen(COL_WHITE);
-        drawWaitingSong();
-        _d.paint();
+        // Unsaved edits: offer to save them before the song (or the drop to
+        // No Song for a title-only entry) replaces them.
+        if (!songIsDirty()) return startSelected();
+        _state = State::GUARD;
+        _guard.askSaveChanges();
     }
     return SetlistResult::NONE;
+}
+
+// OK on the INFO popup: load the selected entry's song, or hand back a
+// title-only entry.
+SetlistResult SetlistPage::startSelected() {
+    const MasterEntry* m = resolveRow(_selectedIdx);
+    if (!m) return SetlistResult::NONE;                // name not in catalog — greyed
+
+    // No file attached → title-only (manual-play song / break): return to
+    // Performance with just the title.  The caller drops to OFF / No Song
+    // for this result — it sends sendSetOff() and clears the local song.
+    if (m->file[0] == '\0') {
+        _loadedFilename[0] = '\0';
+        strncpy(_loadedDisplayName, _list.names[_selectedIdx], sizeof(_loadedDisplayName) - 1);
+        _loadedDisplayName[sizeof(_loadedDisplayName) - 1] = '\0';
+        return SetlistResult::TITLE_ONLY;
+    }
+    if (_selectedMissing) return SetlistResult::NONE;  // file missing — greyed
+
+    char bare[SETLIST_FILE_LEN];
+    strncpy(bare, m->file, sizeof(bare) - 1);
+    bare[sizeof(bare) - 1] = '\0';
+    int blen = (int)strlen(bare);
+    if (blen > 4 && bare[blen - 4] == '.' &&
+        (bare[blen - 3] == 'm' || bare[blen - 3] == 'M')) bare[blen - 4] = '\0';
+
+    strncpy(_pendingFile, m->file, sizeof(_pendingFile) - 1);
+    _pendingFile[sizeof(_pendingFile) - 1] = '\0';
+    strncpy(_pendingName, _list.names[_selectedIdx], sizeof(_pendingName) - 1);
+    _pendingName[sizeof(_pendingName) - 1] = '\0';
+
+    gServerPairing.resetBrowse();
+    _srvLoadStartMs = millis();
+    _srvLoadLate    = false;
+    _pendingRetried = false;
+    _loadFailNote[0] = '\0';
+    gServerPairing.requestSongLoadByName(bare);
+    _state = State::WAITING_SONG;
+    _d.fillScreen(COL_WHITE);
+    drawWaitingSong();
+    _d.paint();
+    return SetlistResult::NONE;
+}
+
+// The save prompt opened by OK: carry on once the edits are saved or let go;
+// otherwise stay on the INFO popup (saying why when the save failed).
+SetlistResult SetlistPage::pollGuard() {
+    SaveGuard::Result g = _guard.poll();
+    if (g == SaveGuard::Result::BUSY) return SetlistResult::NONE;
+    _state = State::INFO;
+    if (g == SaveGuard::Result::SAVED || g == SaveGuard::Result::DISCARDED) {
+        SetlistResult r = startSelected();
+        if (r != SetlistResult::NONE || _state != State::INFO) return r;
+    } else if (g == SaveGuard::Result::FAILED) {
+        snprintf(_loadFailNote, sizeof(_loadFailNote), "   (%s)", _guard.failText());
+    }
+    _d.fillScreen(COL_WHITE);
+    drawList();
+    drawInfo();
+    _d.paint();
+    return SetlistResult::NONE;
+}
+
+void SetlistPage::guardBackdrop(void* ctx) {
+    SetlistPage* p = static_cast<SetlistPage*>(ctx);
+    p->drawList();
+    p->drawInfo();
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

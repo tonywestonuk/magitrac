@@ -185,6 +185,44 @@ static void testModelReply() {
     free(base); free(out);
 }
 
+static void testInput() {
+    printf("INPUT: the performer's key range\n");
+    Song* base = sampleSong();
+    base->midiInNoteMin = 10; base->midiInNoteMax = 48;
+    TextBuf t = makeBuf(64 * 1024);
+    check(songToText(base, t) && strstr(t.p, "\nINPUT low=10 high=48\n"), "written after SONG");
+    Song* out = (Song*)calloc(1, sizeof(Song));
+    SongTextResult r;
+    check(parse("MAGITRAC SONG 1\nSONG name=\"X\" bpm=120\nINPUT low=0 high=55\nBLOCK 0 len=16\nEND\n", base, out, r) &&
+          out->midiInNoteMin == 0 && out->midiInNoteMax == 55, "INPUT low=0 high=55 sets the range");
+    check(parse("MAGITRAC SONG 1\nSONG name=\"X\" bpm=120\nBLOCK 0 len=16\nEND\n", base, out, r) &&
+          out->midiInNoteMin == 10 && out->midiInNoteMax == 48, "no INPUT line: the range is kept");
+    check(parse("MAGITRAC SONG 1\nSONG name=\"X\" bpm=120\nINPUT low=70 high=60\nBLOCK 0 len=16\nEND\n", base, out, r) &&
+          r.skipped == 1 && out->midiInNoteMin == 10 && out->midiInNoteMax == 48, "low above high: skipped, range kept");
+    free(base); free(out); free(t.p);
+}
+
+static void testSummary() {
+    printf("the summary note\n");
+    Song* base = sampleSong();
+    Song* out  = (Song*)calloc(1, sizeof(Song));
+    SongTextResult r;
+    const char* reply =
+        "MAGITRAC SONG 1\n"
+        "SUMMARY I\xE2\x80\x99ve made you an \xE2\x80\x9C" "80s\xE2\x80\x9D groove in A minor \xE2\x80\x94 play A, D or E for minor\xE2\x80\xA6 Have fun! \xF0\x9F\x8E\xB9\n"
+        "SONG name=\"Eighties\" bpm=110 speed=6 start=0\n"
+        "BLOCK 0 len=16 name=\"MINOR\" ref=C end=LOOP\n"
+        "END\n";
+    check(parse(reply, base, out, r), "parses");
+    check(!strcmp(r.summary, "I've made you an \"80s\" groove in A minor - play A, D or E for minor... Have fun! "),
+          "typographic quotes/dash/ellipsis become ASCII, emoji dropped");
+    char longer[400] = "MAGITRAC SONG 1\nSUMMARY ";
+    for (int i = 0; i < 25; i++) strcat(longer, "Sentence. ");
+    strcat(longer, "\nSONG name=\"L\" bpm=100 speed=6 start=0\nBLOCK 0 len=16 end=LOOP\nEND\n");
+    check(parse(longer, base, out, r) && strlen(r.summary) == sizeof(r.summary) - 1, "a long note is cut to fit");
+    free(base); free(out);
+}
+
 static void testFailures() {
     printf("replies that must be refused\n");
     Song* base = sampleSong();
@@ -382,6 +420,8 @@ static void testOrgan() {
 int main() {
     testRoundTrip();
     testModelReply();
+    testSummary();
+    testInput();
     testFailures();
     testOrgan();
     printf("\n%d passed, %d failed\n", sPass, sFail);

@@ -147,6 +147,7 @@ bool songToText(const Song* s, TextBuf& out) {
     textPrintf(out, "SONG name=\"%s\" bpm=%u minbpm=%u maxbpm=%u speed=%u start=%u\n",
                nm, (unsigned)s->bpm, (unsigned)s->minBPM, (unsigned)s->maxBPM,
                (unsigned)s->speed, (unsigned)s->startPattern);
+    textPrintf(out, "INPUT low=%u high=%u\n", (unsigned)s->midiInNoteMin, (unsigned)s->midiInNoteMax);
     for (int c = 1; c < MAX_COLUMNS; c++) {
         const ColumnSettings& cs = s->columns[c];
         if (cs.midiChannel == 0 && !cs.name[0]) continue;
@@ -319,6 +320,33 @@ static void fail(SongTextResult& r, int line, const char* msg) {
     else      snprintf(r.err, sizeof(r.err), "%s", msg);
 }
 
+// The summary is drawn with the e-paper's ASCII font: typographic quotes,
+// dashes and ellipses become their ASCII forms, other non-ASCII is dropped.
+static void summaryAscii(const char* in, size_t n, char* out, size_t cap) {
+    size_t o = 0;
+    for (size_t i = 0; i < n && o + 1 < cap; ) {
+        uint8_t c = (uint8_t)in[i];
+        if (c < 0x80) { if (c >= 0x20) out[o++] = (char)c; i++; continue; }
+        const char* rep = nullptr;
+        if (c == 0xE2 && i + 2 < n && (uint8_t)in[i + 1] == 0x80) {
+            switch ((uint8_t)in[i + 2]) {
+                case 0x98: case 0x99: rep = "'";   break;
+                case 0x9C: case 0x9D: rep = "\"";  break;
+                case 0x93: case 0x94: rep = "-";   break;
+                case 0xA6:            rep = "..."; break;
+            }
+        }
+        if (rep) {
+            for (; *rep && o + 1 < cap; rep++) out[o++] = *rep;
+            i += 3;
+            continue;
+        }
+        i++;
+        while (i < n && ((uint8_t)in[i] & 0xC0) == 0x80) i++;   // the rest of the character
+    }
+    out[o] = '\0';
+}
+
 bool songFromText(const char* text, size_t len, const Song* base, Song* dst,
                   SongTextResult& r) {
     memset(&r, 0, sizeof(r));
@@ -357,10 +385,7 @@ bool songFromText(const char* text, size_t len, const Song* base, Song* dst,
         if (s == e || text[s] == '#') continue;
 
         if (e - s > 8 && strncmp(text + s, "SUMMARY ", 8) == 0) {
-            size_t n = e - s - 8;
-            if (n >= sizeof(r.summary)) n = sizeof(r.summary) - 1;
-            memcpy(r.summary, text + s + 8, n);
-            r.summary[n] = '\0';
+            summaryAscii(text + s + 8, e - s - 8, r.summary, sizeof(r.summary));
             continue;
         }
         if (!inSong) {
@@ -408,6 +433,16 @@ bool songFromText(const char* text, size_t len, const Song* base, Song* dst,
             if (kvInt(L, "maxbpm", 20, 400, v)) dst->maxBPM = (uint16_t)v;
             if (kvInt(L, "speed", 1, 31, v))    dst->speed  = (uint8_t)v;
             if (kvInt(L, "start", 0, MAX_PATTERNS - 1, v)) dst->startPattern = (uint8_t)v;
+            continue;
+        }
+
+        if (!strcmp(kw, "INPUT")) {
+            long lo = dst->midiInNoteMin, hi = dst->midiInNoteMax, v;
+            if (toInt(kv(L, 1, "low", b, sizeof(b)), 0, 127, v))  lo = v;
+            if (toInt(kv(L, 1, "high", b, sizeof(b)), 0, 127, v)) hi = v;
+            if (lo > hi) { fail(r, lineNo, "INPUT low above high"); r.skipped++; continue; }
+            dst->midiInNoteMin = (uint8_t)lo;
+            dst->midiInNoteMax = (uint8_t)hi;
             continue;
         }
 

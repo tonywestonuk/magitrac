@@ -48,11 +48,23 @@ type:
 
 | Cue | What it does |
 |---|---|
-| **WAIT** | When the playhead reaches this row it **halts**. The moment the performer plays the matching note, the row fires instantly and playback continues. If no note comes within **500 ms**, the block restarts from row 0 (or jumps to a queued block). `WAT1` and `WAT2` are the same with 1 s and 2 s timeouts |
+| **WAIT** | When the playhead reaches this row it **halts**. The moment the performer plays the matching note, the row fires instantly and playback continues. If no note comes within **500 ms**, every sounding note is let go and the block restarts from row 0 (or jumps to a queued block). `WAT1` and `WAT2` are the same with 1 s and 2 s timeouts |
 | **SYNC** | Gentle re-alignment, never halts. If the performer plays the matching note within ±1 row of a SYNC, the engine snaps to it (or absorbs a slightly-late hit without drifting the tempo). Outside that window it's ignored. SYNC never changes the BPM |
 | **PASS** (a plain note with no cue type) | "Expected noise": absorbs **one** matching performed note so it doesn't falsely trigger the next WAIT. A passing run through a WAIT note won't derail the song |
 | **PASA** | Pass-All — absorbs **every** matching note until the playhead moves past the row |
 | **AVRG** | When the playhead reaches this row, the tempo is set to the average of the last 4 performer-derived BPMs — lets a new block start at the tempo you were actually playing |
+
+### Rows on the way to a cue
+
+When a key jumps the playhead forward to a WAIT, the band races there as
+if the tempo were infinite: every row between the playhead and the WAIT
+plays, in order, all at once — for a WAIT in the next pass, the rest of
+the current block first, then the next pass up to the WAIT — and the WAIT
+row plays last. Then the tempo is worked out from the whole bar. Cells on
+the way act as they would at any tempo (a STOP stops the song). "All at
+once" is as fast as MIDI allows — about 2 ms a note on the DIN output —
+so a long race through a busy block puts the WAIT row audibly late; organ
+and sample columns cost nothing.
 
 ### How the tempo follows the performer
 
@@ -61,6 +73,24 @@ between two snaps the engine derives the BPM — **the song follows you**,
 not the other way round. The derived tempo is clamped between the song's
 **min BPM** and **max BPM** (fumble protection: a missed cue can't send the
 song to 400 BPM). Notes softer than velocity 20 are ignored as brushes.
+
+The row-distance is song rows, so the measurement carries on through a
+loop, a block-end move and a key that switches block keeping the row (a
+chord change every bar still sets the tempo). Playing ahead of the band
+works too: a cue played early races the band forward to its WAIT, and
+the rows raced through count, so the tempo rises to yours in one go. If
+no WAIT is left in the block, the search carries on into the **next
+pass** — the same block on a loop, or wherever its end goes — to its
+first WAIT, whichever row it is on, wherever the playhead is (only that
+WAIT counts there; a different note does nothing). So cutting a bar short
+reads as a faster bar (up to max BPM). A key-change or key-table jump to
+the top of a block just moves the band: the bar is timed by the rows it
+actually played. To play
+freely in part of a bar without restarting it, cover that part with a
+**PASA** (e.g. a PASA ANY four rows before the end: keys up to there only
+do their per-key action, such as a chord change that keeps the groove's
+place). A seek from the client or a WAIT timeout starts the measurement
+again.
 
 ### Per-key actions (block switch & transpose)
 
@@ -71,13 +101,14 @@ key:
 - **Block switch** — `STAY` (nothing), `>N` (jump to block N keeping the
   current row), or `^N` (jump to block N from the top).
 - **Transpose** — `KEEP` (unchanged), `NOTE` (the played key becomes the
-  new root — hit an E♭ and the whole song transposes to E♭), or `CUSTOM`
-  (a fixed ± semitone offset).
+  new root, counted up from C — hit an E♭ and the band moves up 3
+  semitones, so a block written in C plays in E♭), or `CUSTOM` (a fixed
+  ± semitone offset — e.g. −3 for A, to go down to it instead of up 9).
 
 Transpose applies to all output channels enabled in the song's
-transpose mask (by default: everything except channel 10 drums). Each
-block declares a **reference note** — the key that means "no
-transposition".
+transpose mask (by default: everything except channel 10 drums). Write
+blocks meant to follow `NOTE` with C as their root.  (A block's stored
+reference note isn't used.)
 
 A block-level **key-change mode** additionally decides what happens
 positionally when the performer's pitch class changes: `SAME` keeps the
@@ -150,6 +181,7 @@ glitch). Patches flush at three moments:
 | Min / Max BPM | 60 / 240 | clamp on the derived tempo |
 | MIDI-in channel | ANY | which channel the performer's keyboard is heard on |
 | MIDI-in note range | full | keys outside the window are ignored while playing |
+| Other notes to | OFF | channel 1–16: keys outside the note range (on the MIDI-in channel) are played on that MIDI channel instead, at any velocity, playing or stopped, and are not step input — e.g. another synth with a small keyboard |
 | Performer mask | off | channels 1–4 can be marked "performer-owned" (broadcast to the synth rig as CC115 on ch 16) |
 | Transpose mask | all but ch 10 | which channels follow live transposition |
 | Performance pads | — | 8 named pads, each IMMEDIATE or QUEUED |

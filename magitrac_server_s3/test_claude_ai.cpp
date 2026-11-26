@@ -101,9 +101,12 @@ static std::string http200(const std::string& body, bool chunk) {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
+static uint8_t gFwdChannel = 0;   // the song's OTHER NOTES TO channel, 0 = OFF
+
 static Song* makeSong() {
     Song* s = (Song*)calloc(1, sizeof(Song));
     initSong(s);
+    songSetFwdChannel(*s, gFwdChannel);
     strcpy(s->name, "Old song");
     s->columns[1] = ColumnSettings{ 1, 0, 0, 100, 0, 0, 0, "Piano" };
     NoteGrid g(s->notePool, &s->noteFreeHead, &s->patterns[0].noteHead);
@@ -185,6 +188,7 @@ static void testRequest() {
           "sample list, stray byte made safe");
     check(strstr(user, "SONG name=\"Old song\"") && strstr(user, "N 0 0 1 C-4 - -") && strstr(user, "\nEND\n"),
           "the current song as text");
+    check(!strstr(user, "plays channel"), "no live channel named when OTHER NOTES TO is OFF");
     check(sKey[0] == '\0', "key wiped after the request");
     check(gMockTlsAllocSwaps == 2, "TLS pointed at PSRAM for the request, then back");
 
@@ -197,6 +201,19 @@ static void testRequest() {
           "reply parses: 2 blocks, 5 notes");
     check(!strcmp(r.summary, "A happy two-block song in G at 120 BPM."), "summary");
     free(base); free(out);
+
+    // A song whose keys above the split play the FM1 live names that channel.
+    gFwdChannel = 11;
+    gMockKeyFile = "sk-ant-test-123\n";
+    o = run(http200(stream(ANSWER), true));
+    gFwdChannel = 0;
+    body = gMockSent.substr(gMockSent.find("\r\n\r\n") + 4);
+    JsonDocument doc2;
+    deserializeJson(doc2, body);
+    check(strstr(doc2["messages"][0]["content"] | "",
+                 "The performer plays channel 11 live with the keys above the INPUT range") != nullptr,
+          "the live channel (OTHER NOTES TO) is in the message");
+    check(!strcmp(doc2["output_config"]["effort"] | "", "high"), "effort defaults to high");
 }
 
 static void testStreams() {

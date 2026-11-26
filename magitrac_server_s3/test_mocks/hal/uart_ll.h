@@ -17,9 +17,12 @@ static inline uart_dev_t* _mock_uart_ll_get_hw(int /*n*/) { return (uart_dev_t*)
 #define UART_INTR_RXFIFO_TOUT  (1u << 8)
 
 static inline uint32_t uart_ll_get_txfifo_len(uart_dev_t*)                  { return 128; }
+static inline void vTaskDelay(uint32_t) {}   // midiTx's full-FIFO wait (never full here)
 static uint8_t _mockUartTx[8192];
 static size_t  _mockUartTxLen = 0;
+static uint64_t _mockUartTxTotal = 0;   // every byte ever written (a test can make bytes cost time)
 static inline void     uart_ll_write_txfifo(uart_dev_t*, const uint8_t* b, size_t n) {
+    _mockUartTxTotal += n;
     for (size_t i = 0; i < n && _mockUartTxLen < sizeof(_mockUartTx); i++)
         _mockUartTx[_mockUartTxLen++] = b[i];
 }

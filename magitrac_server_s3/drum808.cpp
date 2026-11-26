@@ -431,6 +431,28 @@ bool drumRender(DrumVoice& v, const DrumShared& d, float* out, int n) {
     return true;
 }
 
-void drumBus(float* buf, int n) {
-    for (int i = 0; i < n; i++) buf[i] = softClip(buf[i]);
+void drumBus(float* l, float* r, int n, DrumBusState& st, float fs) {
+    static float need[DRUM_BLOCK_MAX];
+    const float down  = 1.0f / (0.0003f * fs);              // attack: a full swing in 0.3 ms
+    const int   holdN = (int)(0.020f * fs);                 // hold a kick cycle, so it doesn't ripple
+    const float rel   = 1.0f - expf(-1.0f / (0.150f * fs)); // then recover, τ 150 ms
+    // Backward: the most gain each sample may have and still meet every later
+    // peak in the block, coming down no faster than the attack.
+    float h = 1.0f;
+    for (int i = n - 1; i >= 0; i--) {
+        float a = fmaxf(fabsf(l[i]), fabsf(r[i]));
+        h = fminf((a > 1.0f) ? 1.0f / a : 1.0f, h + down);
+        need[i] = h;
+    }
+    float g = st.gain;
+    int hold = st.hold;
+    for (int i = 0; i < n; i++) {
+        if (need[i] < g)   { g = need[i]; hold = holdN; }
+        else if (hold > 0) hold--;
+        else               g = fminf(g + (1.0f - g) * rel, need[i]);
+        l[i] *= g;
+        r[i] *= g;
+    }
+    st.gain = g;
+    st.hold = hold;
 }

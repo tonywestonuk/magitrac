@@ -10,8 +10,9 @@
 // documented for the model in claude_ai.cpp's system prompt — keep the two in
 // step.  The format is the COMPLETE song: blocks, columns and notes not in
 // the text are cleared.  The organ patch is written as ORGAN (+ SYNTH) lines;
-// a reply without them keeps the base song's patch.  The song-level settings
-// it doesn't carry (perf pads, MIDI-in channel/range, performer mask,
+// a reply without them keeps the base song's patch.  INPUT carries the MIDI-in
+// note range (kept from base when absent).  The song-level settings
+// it doesn't carry (perf pads, MIDI-in channel, performer mask,
 // transpose mask, flags) are taken from `base`.
 
 struct TextBuf {
@@ -32,7 +33,7 @@ struct SongTextResult {
     int  blocks;
     int  skipped;       // lines ignored (unknown or malformed)
     char err[80];
-    char summary[96];   // the SUMMARY line, if any
+    char summary[200];  // the SUMMARY line, if any (Claude's note to the performer)
 };
 
 // Parses the text (anything outside MAGITRAC SONG ... END is ignored) into

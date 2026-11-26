@@ -5,6 +5,7 @@
 #include "TrackerData.h"
 #include "KeyboardPopup.h"
 #include "ConfirmDialog.h"
+#include "SaveGuard.h"
 #include "SetlistStorage.h"
 #include "ServerPairing.h"
 #include "ScrollViewport.h"
@@ -137,6 +138,7 @@ private:
     Song&                _song;
     KeyboardPopup        _keyboard;
     ConfirmDialog        _dialog;
+    SaveGuard            _guard;      // "save changes?" before a load replaces the song
     ScrollViewport       _msView;     // master-select picker
     ScrollViewport       _pickView;   // server song-file picker
 
@@ -151,6 +153,7 @@ private:
         KBD_NOTES,
         PICK_FILE_SRV,
         CONFIRM_DELETE,
+        GUARD,                        // _guard is up (OK pressed with unsaved edits)
     };
 
     State   _state;
@@ -240,6 +243,9 @@ private:
     // ── INFO ─────────────────────────────────────────────────────────────────
     void drawInfo();
     SetlistResult pollInfo();
+    SetlistResult startSelected();
+    SetlistResult pollGuard();
+    static void guardBackdrop(void* ctx);
     bool hitInfoOk(int sx, int sy) const;
     bool hitInfoRemove(int sx, int sy) const;
     bool hitInfoCancel(int sx, int sy) const;

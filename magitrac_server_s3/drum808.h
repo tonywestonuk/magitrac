@@ -26,7 +26,7 @@
 // drum's VCA), so a voice only runs what is after its VCA.  No dependence on
 // the hardware: test_drum808.cpp runs it on the Mac.
 
-#define DRUM_BLOCK_MAX   128
+#define DRUM_BLOCK_MAX   176   // ≥ the organ's block (AUDIO_BLOCK_FRAMES) at 44.1 kHz
 #define DRUM_WORK_FLOATS (7 * DRUM_BLOCK_MAX)   // drumInit's work area
 
 enum : uint8_t {
@@ -87,5 +87,12 @@ bool drumRender(DrumVoice& v, const DrumShared& d, float* out, int n);
 // Roughly how loud the voice still is, 0..1 (for voice stealing).
 float drumLevel(const DrumVoice& v);
 
-// The mix bus: a soft limiter (io-808 has one on its output), ±1 peak.
-void drumBus(float* buf, int n);
+// The mix bus (the 808's and the CR78's): a peak limiter, ±1 ceiling, the two
+// sides linked.  Its gain only ever moves smoothly, so a loud kick turns the
+// hats playing with it down for a moment instead of bending them — the soft
+// clip it replaced shaped the whole sum by the kick's waveform (a hat with a
+// full kick came out with distortion only 1 dB under it).  No added latency:
+// the block is already rendered, so the gain comes down ahead of the block's
+// own peaks.  `l` and `r` must be different buffers; n <= DRUM_BLOCK_MAX.
+struct DrumBusState { float gain = 1.0f; int hold = 0; };
+void drumBus(float* l, float* r, int n, DrumBusState& st, float fs);

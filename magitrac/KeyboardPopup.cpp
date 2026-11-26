@@ -37,13 +37,15 @@ KeyboardPopup::KeyboardPopup(EPD_PainterAdafruit& display, GT911_Lite& touch)
     , _wasDown(false)
     , _symLayer(false)
     , _upperCase(true)
+    , _fileName(false)
 {}
 
 // ── Public ────────────────────────────────────────────────────────────────────
 
-void KeyboardPopup::open(char* buf, uint8_t maxLen) {
+void KeyboardPopup::open(char* buf, uint8_t maxLen, bool fileName) {
     _buf       = buf;
     _maxLen    = maxLen;
+    _fileName  = fileName;
     _open      = true;
     _done      = false;
     _symLayer  = false;
@@ -136,7 +138,7 @@ bool KeyboardPopup::poll() {
             if (len > 0) _buf[len - 1] = '\0';
             drawTextField();
             _d.paintLater();
-        } else if (ch) {
+        } else if (ch && allowed(ch)) {
             int len = strlen(_buf);
             if (len < _maxLen - 1) {
                 _buf[len]     = ch;
@@ -181,17 +183,17 @@ void KeyboardPopup::drawKeyRow(int y, const char* keys, int count, int xOffset) 
             k = (char)(k - 'A' + 'a');
         }
         label[0] = k;
-        drawKey(xOffset + i * KBD_SLOT_W, y, KBD_KEY_W, label);
+        drawKey(xOffset + i * KBD_SLOT_W, y, KBD_KEY_W, label, allowed(k));
     }
 }
 
-void KeyboardPopup::drawKey(int x, int y, int w, const char* label) {
+void KeyboardPopup::drawKey(int x, int y, int w, const char* label, bool enabled) {
     int h = KBD_KEY_H;
     _d.fillRect(x, y, w, h, COL_WHITE);
-    _d.drawRect(x, y, w, h, COL_BLACK);
+    _d.drawRect(x, y, w, h, enabled ? COL_BLACK : COL_DKGREY);
 
     _d.setTextSize(3);
-    _d.setTextColor(COL_BLACK);
+    _d.setTextColor(enabled ? COL_BLACK : COL_DKGREY);
     int charW  = 18;
     int charH  = 24;
     int labelW = strlen(label) * charW;
@@ -241,6 +243,12 @@ char KeyboardPopup::hitKey(int sx, int sy,
     }
 
     return 0;
+}
+
+bool KeyboardPopup::allowed(char k) const {
+    if (!_fileName) return true;
+    return (k >= 'A' && k <= 'Z') || (k >= 'a' && k <= 'z') || (k >= '0' && k <= '9') ||
+           k == ' ' || k == '-' || k == '_';
 }
 
 void KeyboardPopup::rawToScreen(int rx, int ry, int& sx, int& sy) const {

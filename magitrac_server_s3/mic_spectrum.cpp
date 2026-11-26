@@ -1,6 +1,6 @@
 // mic_spectrum.cpp — ES8388 mic capture + FFT + beat detect for CoreS3.
 //
-// Reads 16-bit stereo from the shared audio codec (32 kHz), takes the LEFT
+// Reads 16-bit stereo from the shared audio codec (AUDIO_CODEC_RATE_HZ), takes the LEFT
 // channel only, runs an FFT, broadcasts the 5 per-band magnitudes + beat info on
 // each FFT cycle via PPOSB (pixelpostSendAudio).  No heartbeat — when the
 // mic isn't active no packets go out.  Posts not running a mic-reactive
@@ -131,7 +131,7 @@ int32_t  micRecPeakTake() {
 static float gain[PP_AUDIO_BANDS];   // per-band AGC; seeded to 60 in spectrumInit()
 
 // ── Chord path ────────────────────────────────────────────────────────────
-// A second, larger FFT (4096-pt ≈ 7.8 Hz/bin at 32 kHz) over a sliding window
+// A second, larger FFT (4096-pt ≈ 7.8 Hz/bin at 32 kHz, 10.8 at 44.1) over a sliding window
 // of the last four mic reads.  The 1024-pt band FFT is too coarse to separate
 // semitones in the low/mid range; this one resolves them well enough to fold
 // into a chroma vector.  Allocated only while the chord screen is up.
@@ -257,7 +257,9 @@ static void processBands() {
     fft.compute(monoBuf, vReal, /*use_hann_window=*/true);
 
     // ── Beat detection (Patin-style energy threshold on bass band) ───
-    static float    sBeatHistory[32] = {0};
+    // ~1 s of FFT frames (32 at 32 kHz) at whatever rate the codec runs.
+    static const int BEAT_HIST = audioAt32k(32);
+    static float    sBeatHistory[BEAT_HIST] = {0};
     static int      sBeatHistIdx  = 0;
     static bool     sBeatHistFull = false;
     static uint32_t sLastBeatMs   = 0;
@@ -266,7 +268,7 @@ static void processBands() {
 
     float bassMag = bandMagnitude(50.0f, 200.0f);
 
-    int histN = sBeatHistFull ? 32 : sBeatHistIdx;
+    int histN = sBeatHistFull ? BEAT_HIST : sBeatHistIdx;
     float histSum = 0.0f;
     for (int i = 0; i < histN; i++) histSum += sBeatHistory[i];
     float histMean = histN > 0 ? histSum / (float)histN : 0.0f;
@@ -288,7 +290,7 @@ static void processBands() {
     }
 
     sBeatHistory[sBeatHistIdx] = bassMag;
-    sBeatHistIdx = (sBeatHistIdx + 1) % 32;
+    sBeatHistIdx = (sBeatHistIdx + 1) % BEAT_HIST;
     if (sBeatHistIdx == 0) sBeatHistFull = true;
 
     uint8_t bands[PP_AUDIO_BANDS] = {0};

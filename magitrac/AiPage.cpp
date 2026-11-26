@@ -6,6 +6,7 @@
 #include <string.h>
 
 char AiPage::sPrompt[AI_PROMPT_LEN] = "Create a happy song in G";
+char AiPage::sNoteShown[AI_TEXT_LEN] = "";
 
 static const uint32_t AIP_REPLY_MS = 5000;   // a request with no status by then failed
 
@@ -26,11 +27,16 @@ static const int ST_CHARS  = 74;
 
 // Buttons.
 static const int BT_Y = 410, BT_H = 110, BT_W = 300, BT_GAP = 40;
+
+// Claude's note when a song arrives: a box over the page, closed by any tap.
+static const int PU_X = 80, PU_Y = 90, PU_W = 800, PU_H = 380;
+static const int PU_BAR_H = 54, PU_TS = 3, PU_CHARS = (PU_W - 60) / (6 * PU_TS), PU_LINES = 7;
 static const int BT_X0 = (960 - (2 * BT_W + BT_GAP)) / 2;
 static const int BT1_X = (960 - BT_W) / 2;
 
 void AiPage::open() {
     _typing    = false;
+    _popup     = false;
     _heldKey   = 0;
     _wasDown   = _touch.isTouched;
     _backArmed = false;
@@ -228,6 +234,19 @@ void AiPage::draw() {
         drawStatus();
         drawButtons();
     }
+    if (_popup) drawPopup();
+}
+
+void AiPage::drawPopup() {
+    _d.fillRect(PU_X, PU_Y, PU_W, PU_H, COL_WHITE);
+    for (int i = 0; i < 3; i++) _d.drawRect(PU_X + i, PU_Y + i, PU_W - 2 * i, PU_H - 2 * i, COL_BLACK);
+    _d.fillRect(PU_X, PU_Y, PU_W, PU_BAR_H, COL_BLACK);
+    _d.setTextColor(COL_WHITE);
+    centred(_d, "From Claude", PU_Y + (PU_BAR_H - 24) / 2, 3);
+    _d.setTextColor(COL_BLACK);
+    wrapped(_d, sNoteShown, 0, PU_Y + PU_BAR_H + 26, PU_TS, PU_CHARS, PU_LINES, true);
+    _d.setTextColor(COL_DKGREY);
+    centred(_d, "tap to close", PU_Y + PU_H - 34, 2);
 }
 
 int AiPage::buttonAt(int sx, int sy) const {
@@ -317,9 +336,15 @@ AiPage::Result AiPage::poll() {
         _st      = s;
         _waiting = false;
         _note[0] = '\0';
+        if (s.state == AI_ST_DONE && s.text[0] && strcmp(s.text, sNoteShown) != 0) {
+            strlcpy(sNoteShown, s.text, sizeof(sNoteShown));
+            _popup  = true;
+            _typing = false;
+            full    = true;
+        }
         if (!_typing) {   // the status isn't on screen while typing; DONE draws it
-            if (full) draw();
-            else      drawStatus();
+            if (full || _popup) draw();
+            else                drawStatus();
             _d.paintLater();
         }
     }
@@ -344,6 +369,17 @@ AiPage::Result AiPage::poll() {
     bool down = _touch.isTouched;
     int sx, sy;
     rawToScreen(_touch.x, _touch.y, sx, sy);
+
+    if (_popup) {   // any tap closes it, and does nothing else
+        if (down && !_wasDown) _wasDown = true;
+        else if (!down && _wasDown) {
+            _wasDown = false;
+            _popup   = false;
+            draw();
+            _d.paintLater();
+        }
+        return Result::NONE;
+    }
 
     if (down && !_wasDown) {
         _wasDown   = true;

@@ -83,20 +83,6 @@ DrumTrackImportPage::DrumTrackImportPage(EPD_PainterAdafruit& display,
 void DrumTrackImportPage::open(uint8_t patternIdx, uint8_t startCol) {
     _patIdx        = patternIdx;
     _startCol      = startCol;
-    _mode          = Mode::COLUMN_EDITOR;
-    _resyncMask    = 0;
-    _imported      = false;
-    _wasDown       = false;
-    _scroll        = 0;
-    _dragMoved     = false;
-    _selectedBlock = 0;
-    enterLoadingList();
-}
-
-void DrumTrackImportPage::openForDrumEditor(uint8_t patternIdx) {
-    _patIdx        = patternIdx;
-    _startCol      = 1;   // unused in this mode
-    _mode          = Mode::DRUM_EDITOR;
     _resyncMask    = 0;
     _imported      = false;
     _wasDown       = false;
@@ -302,17 +288,9 @@ void DrumTrackImportPage::drawBlockChoose() {
     _d.setCursor(60, DT_BC_INFO_Y);
     _d.print(drumsLine);
 
-    // Drum-editor mode has no destination range: DrumEditorPage::importBlock
-    // clears the block's ch10 notes and allocates columns itself.
-    const bool drumMode = (_mode == Mode::DRUM_EDITOR);
-
     char allocLine[80];
     if (activeN == 0) {
         snprintf(allocLine, sizeof(allocLine), "(empty block - nothing to import)");
-    } else if (drumMode) {
-        snprintf(allocLine, sizeof(allocLine),
-                 songOrganIsDrums(_song) ? "Imports into this block's organ drum columns"
-                                         : "Imports into this block's drum (ch10) columns");
     } else {
         int endCol = (int)_startCol + activeN - 1;
         if (endCol >= MAX_COLUMNS) {
@@ -343,36 +321,24 @@ void DrumTrackImportPage::drawBlockChoose() {
         _d.print(kitBuf);
     }
 
-    // Warning if the notes the import will clear already exist in this
-    // pattern: the destination cols (column mode) or any ch10 col (drum mode).
-    bool overflow = (!drumMode && activeN > 0
-                     && (int)_startCol + activeN - 1 >= MAX_COLUMNS);
+    // Warning if the destination columns already hold notes in this pattern
+    // (the import clears them).
+    bool overflow = (activeN > 0 && (int)_startCol + activeN - 1 >= MAX_COLUMNS);
     bool hasExisting = false;
     if (!overflow && activeN > 0) {
         const NoteGrid g(_song.notePool, &_song.patterns[_patIdx].noteHead);
         const uint8_t patLen = _song.patterns[_patIdx].length;
-        if (drumMode) {
-            for (int c = 1; c < MAX_COLUMNS && !hasExisting; c++) {
-                if (!isDrumColumn(_song, c)) continue;
-                for (uint8_t r = 0; r < patLen; r++) {
-                    if (g.has(r, (uint8_t)c)) { hasExisting = true; break; }
-                }
-            }
-        } else {
-            for (int i = 0; i < activeN && !hasExisting; i++) {
-                uint8_t col = _startCol + i;
-                for (uint8_t r = 0; r < patLen; r++) {
-                    if (g.has(r, col)) { hasExisting = true; break; }
-                }
+        for (int i = 0; i < activeN && !hasExisting; i++) {
+            uint8_t col = _startCol + i;
+            for (uint8_t r = 0; r < patLen; r++) {
+                if (g.has(r, col)) { hasExisting = true; break; }
             }
         }
     }
     if (hasExisting) {
         _d.setTextSize(2);
         _d.setCursor(60, DT_BC_WARN_Y);
-        _d.print(drumMode
-                 ? "This block's existing drum notes will be cleared."
-                 : "Destination columns already have notes - will be cleared.");
+        _d.print("Destination columns already have notes - will be cleared.");
     }
 
     uiButton(_d, DT_BC_CANCEL_X, DT_BC_BTN_Y, DT_BC_BTN_W, DT_BC_BTN_H,
@@ -433,8 +399,7 @@ bool DrumTrackImportPage::canImportSelected() const {
     int activeIdx[DRUM_PATTERN_MAX_INSTRS];
     int activeN = blk->activeIndices(activeIdx, DRUM_PATTERN_MAX_INSTRS);
     if (activeN == 0) return false;
-    if (_mode == Mode::COLUMN_EDITOR
-        && (int)_startCol + activeN - 1 >= MAX_COLUMNS) return false;
+    if ((int)_startCol + activeN - 1 >= MAX_COLUMNS) return false;
     return true;
 }
 
@@ -621,17 +586,8 @@ void DrumTrackImportPage::pollBlockChoose() {
                 return;
             }
             if (sx >= DT_BC_IMPORT_X && sx < DT_BC_IMPORT_X + DT_BC_BTN_W) {
-                // Button reads "(N/A)" — nothing to import.  In drum-editor
-                // mode going ahead would wipe the block's drums for nothing.
-                if (!canImportSelected()) return;
+                if (!canImportSelected()) return;   // button reads "(N/A)"
                 auditionStop();
-                if (_mode == Mode::DRUM_EDITOR) {
-                    // Caller handles the actual placement via pickedFile()
-                    // + pickedBlock() + pickedKit().
-                    _imported = true;
-                    _state    = State::DONE;
-                    return;
-                }
                 wipeFB(_d); drawLoading("Applying..."); _d.paintLater();
                 if (applyImport()) {
                     _imported = true;

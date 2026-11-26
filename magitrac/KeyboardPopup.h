@@ -42,7 +42,9 @@ public:
     // characters.  Caller owns buf; the keyboard writes into it directly as
     // keys are tapped.  CANCEL puts back the text buf held when open() was
     // called, so a cancelled edit leaves the caller's buffer untouched.
-    void open(char* buf, uint8_t maxLen);
+    // fileName: only what a song's file name may hold (letters, digits, space,
+    // '-' and '_'); the other keys show disabled and do nothing.
+    void open(char* buf, uint8_t maxLen, bool fileName = false);
 
     bool isOpen() const { return _open; }
 
@@ -69,10 +71,12 @@ private:
     bool    _wasDown;
     bool    _symLayer;     // true = number/symbol layer
     bool    _upperCase;    // alpha layer case (true = QWERTY..., false = qwerty...)
+    bool    _fileName;     // file-name characters only (see open())
+    bool    allowed(char k) const;
 
     void drawTextField();
     void drawKeyRow(int y, const char* keys, int count, int xOffset);
-    void drawKey(int x, int y, int w, const char* label);
+    void drawKey(int x, int y, int w, const char* label, bool enabled = true);
     void toggleCase();
 
     // Map screen coords to a key.  Returns the char, or 0 for no key.

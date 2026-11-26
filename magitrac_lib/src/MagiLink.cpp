@@ -1,12 +1,17 @@
 // MagiLink.cpp — see header for purpose / scope.
 #include "MagiLink.h"
+#include "MagiMsg.h"
 #include "esp_heap_caps.h"
 #include <WiFi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
 #include <lwip/sockets.h>
+#include <lwip/tcpip.h>
+#include <lwip/etharp.h>
+#include <lwip/netif.h>
 #include <string.h>
+#include <errno.h>
 
 // ── Tuning ──────────────────────────────────────────────────────────────────
 // 8 KB stack — registered callbacks run on this task and can do
@@ -42,6 +47,11 @@ static const uint32_t RECV_STALL_MS     = 30000;
 // WiFi.status() still reports WL_CONNECTED — a stale association left behind
 // when the server's AP power-cycled.  See _runConnectLoop.
 static const uint32_t STALE_ASSOC_MS    = 8000;
+// The same on a router network (EXTERNAL_AP).  The router doesn't go away
+// when the server reboots, and re-joining it throws away the ARP entries the
+// next connect needs, so the reset there is only for a router that really
+// did vanish and come back.
+static const uint32_t STALE_ASSOC_ROUTER_MS = 60000;
 
 // TCP keepalive — detects silently-dropped connections (server power-cycle,
 // WiFi blackhole, etc.).  Probes only fire when the link is idle; active
@@ -319,16 +329,46 @@ void MagiLink::_target(IPAddress& ip, uint16_t& port) {
     ip = IPAddress(v4);
 }
 
+// The hardware address the stack has resolved for `ip` (false while it is
+// unresolved).  For the connect-failure log: tells "can't find the server on
+// the network" from "found it, but it doesn't answer".
+static bool arpLookup(IPAddress ip, uint8_t mac[6]) {
+    ip4_addr_t want;
+    want.addr = (uint32_t)ip;
+    bool found = false;
+    LOCK_TCPIP_CORE();
+    for (struct netif* n = netif_list; n && !found; n = n->next) {
+        struct eth_addr* ea = nullptr;
+        const ip4_addr_t* ipr = nullptr;
+        if (etharp_find_addr(n, &want, &ea, &ipr) >= 0 && ea) {
+            memcpy(mac, ea->addr, 6);
+            found = true;
+        }
+    }
+    UNLOCK_TCPIP_CORE();
+    return found;
+}
+
 void MagiLink::_runConnectLoop() {
     while (true) {
         // Wait until WiFi STA is associated.  Auto-reconnect alone isn't
         // enough: if the STA's first reassociation attempt fails (AP not
         // quite back yet after server reset), arduino-esp32 parks in
         // WL_CONNECT_FAILED and never tries again.  Kick it explicitly
-        // every 3s while stuck.
+        // every kickMs while stuck.
         uint32_t waitStartMs   = millis();
         uint32_t lastReconnect = 0;
         bool     waited        = false;
+        // How often to kick.  The server's own AP (the fixed address) joins
+        // well inside 3 s.  A router network scans every channel for its
+        // strongest AP and then waits on DHCP, which can run past 3 s: kicking
+        // that often aborted every join ("sta bss deleted") and the client
+        // never got back on.
+        IPAddress kickIp; uint16_t kickPort;
+        _target(kickIp, kickPort);
+        uint32_t kickMs = (kickIp == IPAddress(MAGI_SERVER_IP_0, MAGI_SERVER_IP_1,
+                                               MAGI_SERVER_IP_2, MAGI_SERVER_IP_3))
+                        ? 3000 : 15000;
         while (WiFi.status() != WL_CONNECTED) {
             waited = true;
             if (_holdReconnect) {               // a WiFi scan is running
@@ -338,7 +378,7 @@ void MagiLink::_runConnectLoop() {
             }
             WiFi.setAutoReconnect(true);
             uint32_t now = millis();
-            if (now - lastReconnect >= 3000) {
+            if (now - lastReconnect >= kickMs) {
                 lastReconnect = now;
                 WiFi.reconnect();
             }
@@ -357,7 +397,20 @@ void MagiLink::_runConnectLoop() {
         Serial.printf("[LINK-CON] connecting to %s:%u\n",
                       peerIp.toString().c_str(), (unsigned)peerPort);
         uint32_t connectStartMs = millis();
+        uint32_t attemptStartMs = connectStartMs;
+        // On the server's own AP the gateway is the server.
+        uint32_t staleMs = (WiFi.gatewayIP() == peerIp) ? STALE_ASSOC_MS
+                                                        : STALE_ASSOC_ROUTER_MS;
         while (!_impl->peer.connect(peerIp, peerPort, 5000)) {
+            int err = errno;
+            uint8_t mac[6];
+            char arp[20] = "unresolved";
+            if (arpLookup(peerIp, mac))
+                snprintf(arp, sizeof(arp), "%02x:%02x:%02x:%02x:%02x:%02x",
+                         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+            Serial.printf("[LINK-CON] connect failed after %ums (errno %d) arp %s bssid %s ch %d rssi %d\n",
+                          (unsigned)(millis() - attemptStartMs), err, arp,
+                          WiFi.BSSIDstr().c_str(), (int)WiFi.channel(), (int)WiFi.RSSI());
             vTaskDelay(pdMS_TO_TICKS(CONNECT_RETRY_MS));
             if (_retarget) break;   // a new address: start again there
             // If WiFi dropped while we were retrying, jump back to outer
@@ -370,13 +423,14 @@ void MagiLink::_runConnectLoop() {
             // re-entered — the link wedges until a manual client reboot
             // (exactly the "client wouldn't reconnect" gig failure).  Force a
             // fresh association if connects keep failing despite "connected".
-            if (millis() - connectStartMs > STALE_ASSOC_MS && !_holdReconnect) {
+            if (millis() - connectStartMs > staleMs && !_holdReconnect) {
                 Serial.println("[LINK-CON] connect stuck w/ WL_CONNECTED — forcing reassoc");
                 WiFi.disconnect();
                 vTaskDelay(pdMS_TO_TICKS(200));
                 WiFi.reconnect();
                 break;   // re-enter outer wait-for-association loop
             }
+            attemptStartMs = millis();
         }
         if (!_impl->peer.connected()) continue;  // either way, try again
 

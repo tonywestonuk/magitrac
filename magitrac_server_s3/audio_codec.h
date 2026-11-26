@@ -33,5 +33,20 @@ size_t audioCodecRecordSome(uint8_t* buf, size_t bytes, uint32_t waitMs);
 // with sample playback).  Cheap no-op if already in the requested mode.
 void audioCodecSetLowLatency(bool low);
 
-// Fixed at codec init time — both directions share these.
-static const uint32_t AUDIO_CODEC_RATE_HZ = 32000;   // matches mic_spectrum FFT
+// THE sample rate — playback and the mic share it, fixed at codec init.  This
+// is the one line to change (32000 or 44100): everything rate-dependent is
+// derived from it — the codec's clocking, the render block, the DMA pools, the
+// organ's delay lines and filters.  The organ's FX were tuned at 32 kHz; at
+// 32000 every derived value is exactly the original.
+static const uint32_t AUDIO_CODEC_RATE_HZ = 44100;
+static_assert(AUDIO_CODEC_RATE_HZ == 32000 || AUDIO_CODEC_RATE_HZ == 44100,
+              "the ES8388 setup only knows these two");
+
+// A length in samples tuned at 32 kHz, at this rate (rounded): the same time.
+static constexpr int audioAt32k(int n32) {
+    return (int)(((int64_t)n32 * AUDIO_CODEC_RATE_HZ + 16000) / 32000);
+}
+
+// The organ renders 4 ms a block at any rate (128 frames at 32 kHz, 176 at
+// 44.1 kHz), so whatever steps once per block keeps its timing.
+static const int AUDIO_BLOCK_FRAMES = (int)(AUDIO_CODEC_RATE_HZ / 250);

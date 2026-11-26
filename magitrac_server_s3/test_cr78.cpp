@@ -7,7 +7,7 @@
 //       test_cr78.cpp -o test_cr78 && ./test_cr78 [wav-dir]
 // With a directory it also writes each drum there as a 32 kHz WAV, and a
 // short beat (beat.wav), to listen to.  `./test_cr78 --fit` prints the
-// RAW_PEAK table for cr78.cpp.
+// RAW_PEAK_32K table for cr78.cpp (-DTEST_FS=44100: RAW_PEAK_44K).
 #ifndef ARDUINO
 #include <stdio.h>
 #include <math.h>
@@ -16,7 +16,10 @@
 #include "test_mocks/Arduino.h"
 #include "cr78.cpp"
 
-static const float FS = 32000.0f;
+#ifndef TEST_FS
+#define TEST_FS 32000.0f   // -DTEST_FS=44100 for the 44.1 kHz fit
+#endif
+static const float FS = TEST_FS;
 static const int   BLK = 128;
 static int sPass = 0, sFail = 0;
 static void check(bool ok, const char* what) {
@@ -102,8 +105,8 @@ static float zcFreq(const float* x, float a, float b) {
     return (c > 0) ? c * FS / (float)(lastC - first) : 0.0f;
 }
 
-static float buf[(int)(3 * 32000)], buf2[(int)(3 * 32000)];
-static const int N = (int)(3 * 32000);
+static float buf[(int)(3 * 44100)], buf2[(int)(3 * 44100)];
+static const int N = (int)(3 * FS);
 
 int main(int argc, char** argv) {
     bool fit = argc > 1 && !strcmp(argv[1], "--fit");
@@ -111,7 +114,8 @@ int main(int argc, char** argv) {
     const int s4[5] = { 4, 4, 4, 4, 4 };
 
     if (fit) {
-        printf("static const float RAW_PEAK[CR_COUNT] = {   // test_cr78 --fit\n   ");
+        printf("static const float RAW_PEAK_%s[CR_COUNT] = {   // test_cr78 --fit\n   ",
+               FS > 38000.0f ? "44K" : "32K");
         for (int i = 0; i < CR_COUNT; i++) {
             Hit h = renderOne(i, NOTE[i], 127, s4, buf, N);
             // Noisy and free-running voices: the loudest of several hits.
@@ -318,8 +322,8 @@ int main(int argc, char** argv) {
     {
         // Bossa nova-ish, 120 BPM sixteenths, four bars.
         const int bars = 4, steps = 16 * bars, stepN = (int)(FS * 0.125f);
-        static float beat[16 * 4 * 4000 + 32000];
-        int total = steps * stepN + 32000;
+        static float beat[16 * 4 * 5513 + 44100];   // room for 44.1 kHz
+        int total = steps * stepN + (int)FS;
         memset(beat, 0, sizeof(float) * total);
         Cr78Shared d;
         cr78Init(d, FS, sWork);

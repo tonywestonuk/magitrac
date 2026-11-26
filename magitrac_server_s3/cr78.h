@@ -34,7 +34,7 @@
 //
 // No dependence on the hardware: test_cr78.cpp runs it on the Mac.
 
-#define CR78_BLOCK_MAX   128
+#define CR78_BLOCK_MAX   176   // ≥ the organ's block (AUDIO_BLOCK_FRAMES) at 44.1 kHz
 #define CR78_WORK_FLOATS (3 * CR78_BLOCK_MAX)   // cr78Init's work area
 
 enum : uint8_t {

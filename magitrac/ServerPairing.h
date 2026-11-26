@@ -101,8 +101,10 @@ public:
     // to the patch / note-set stream.  Used by autosave.
     // isAutosave=true routes the server's write to /autosave/<name>.mgt
     // (power-loss recovery); false writes to the canonical /songs/<name>.mgt
-    // and clears any pending /autosave/<name>.mgt.
-    bool sendSaveActive(const char* name, bool isAutosave = false);
+    // and clears any pending /autosave/<name>.mgt.  replace=false (a SAVE AS)
+    // makes the server refuse a name another song already has: the result
+    // comes back !ok with saveResultExists().
+    bool sendSaveActive(const char* name, bool isAutosave = false, bool replace = true);
 
     // ── Save result (MSG_SAVE_RESULT from the server) ─────────────────────────
     // The server answers sendSaveActive() and a NAMED sendSongToServer() with
@@ -114,6 +116,7 @@ public:
     bool        saveResultOk() const;           // true = written and verified
     bool        saveResultIsAutosave() const;   // echoes the request
     const char* saveResultName() const;         // as requested, no extension
+    bool        saveResultExists() const;       // !ok: another song has the name
     void        clearSaveResult();
     // Tell the server to call initSong() on its in-memory copy — keeps
     // client and server in sync after the user creates a new blank song.
@@ -245,7 +248,9 @@ public:
     bool sendCancelQueue();
 
     // ── Column preview ───────────────────────────────────────────────────────
-    bool sendPreviewStart(uint8_t pattern, uint8_t col);
+    // col: a column, or PREVIEW_COL_DRUMS; rowMs 0 = the song's tempo.
+    bool sendPreviewStart(uint8_t pattern, uint8_t col, uint16_t rowMs = 0,
+                          uint8_t flags = 0);
     bool sendPreviewStop();
     // Drain the latest preview-row update.  Returns false if no update pending.
     bool pollPreviewRow(uint8_t* row);
@@ -295,6 +300,8 @@ public:
     // yet, or the pushed song has no file (new / never saved).  Read it when
     // copySong() succeeds — a later push replaces it.
     const char* pushedSongFile() const;
+    // Whether that song has changes its file doesn't (the server tracks it).
+    bool        pushedSongDirty() const { return _pushedSongDirty; }
 
     // ── Server discovery (MSG_SERVER_ANNOUNCE) ───────────────────────────
     // True once we've seen at least one beacon since boot.  Used by the
@@ -433,12 +440,15 @@ private:
     // the stream being received, _pushedSongFile to the last one that completed.
     char     _pushIncomingFile[SRV_FNAME_MAX] = {};
     char     _pushedSongFile[SRV_FNAME_MAX]   = {};
+    bool     _pushIncomingDirty = false;   // same pair for the header's dirty flag
+    bool     _pushedSongDirty   = false;
 
     // Last MSG_SAVE_RESULT.  Written on the link task, read on the UI task:
     // the fields are stored first and the flag raised last.
     volatile bool _saveResultPending    = false;
     bool          _saveResultOk         = false;
     bool          _saveResultIsAutosave = false;
+    bool          _saveResultExists     = false;
     char          _saveResultName[SRV_NAME_MAX] = {};
 
     // Instruments receive buffer

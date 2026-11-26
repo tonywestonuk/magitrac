@@ -662,12 +662,18 @@ struct MsgCancelQueue {
     uint16_t length = sizeof(MsgCancelQueue);
 };
 
-// Client → Server: start column preview
+// Client → Server: start a preview loop of one pattern — one column (the
+// column editor) or every drum column (the drum editor).  The server plays it
+// and reports its playhead with MSG_PREVIEW_ROW; the client only draws.
+#define PREVIEW_COL_DRUMS 0xFE   // col: every drum column, mutes ignored
+#define PREVIEW_KEEP_ROW  0x01   // flags: same loop already playing — just retime it
 struct MsgPreviewStart {
     uint8_t  id     = MSG_PREVIEW_START;
     uint16_t length = sizeof(MsgPreviewStart);
     uint8_t  pattern;
-    uint8_t  col;   // 1..MAX_COLUMNS-1 — col 0 makes no MIDI sound
+    uint8_t  col;        // 1..MAX_COLUMNS-1 (col 0 makes no sound), or PREVIEW_COL_DRUMS
+    uint16_t rowMs = 0;  // ms per row; 0 = the song's bpm/speed
+    uint8_t  flags = 0;  // PREVIEW_KEEP_ROW
 };
 
 // Client → Server: stop column preview.
@@ -991,7 +997,7 @@ struct MsgSampleRecStatus {
 // kept for UNDO until the next START or song load.  The API key is read from
 // the server's SD card (/ai/key.txt) and never crosses the link.
 #define AI_PROMPT_LEN  256
-#define AI_TEXT_LEN    96
+#define AI_TEXT_LEN    200   // Claude's note to the performer (prompt asks for <= 180)
 
 enum AiOp : uint8_t {
     AI_OP_START  = 0,   // prompt[] = what to do
@@ -1075,8 +1081,9 @@ struct MsgSongPushHeader {
     uint16_t length = sizeof(MsgSongPushHeader);
     uint32_t total_size;
     char     name[SRV_FNAME_MAX];   // active song's file name WITH .mgt; empty if it has no file yet
+    uint8_t  dirty;                 // 1 = changed since it was loaded / last saved to that file
 };
-// 1 + 2 + 4 + 24 = 31 bytes
+// 1 + 2 + 4 + 24 + 1 = 32 bytes
 
 struct MsgSongPushBody {
     uint8_t  id     = MSG_SONG_PUSH_BODY;
@@ -1192,8 +1199,10 @@ struct MsgSaveActive {
     uint16_t length = sizeof(MsgSaveActive);
     char     name[SRV_NAME_MAX];     // 24 — destination filename (no .mgt)
     uint8_t  is_autosave;            // 1 = write to /autosave/, 0 = write to /songs/
+    uint8_t  replace;                // 0 = refuse (MsgSaveResult.exists) if another song
+                                     //     already has the name; 1 = overwrite it
 };
-// 1 + 2 + 24 + 1 = 28 bytes
+// 1 + 2 + 24 + 1 + 1 = 29 bytes
 
 // ── Save result (server → client) ─────────────────────────────────────────
 // Reply to MSG_SAVE_ACTIVE and to a NAMED full-song save (MsgSongSaveHeader
@@ -1206,8 +1215,9 @@ struct MsgSaveResult {
     uint8_t  ok;           // 1 = written and verified, 0 = failed / nothing to save
     uint8_t  is_autosave;  // echoes the request
     char     name[SRV_NAME_MAX];   // as requested, no extension
+    uint8_t  exists;       // ok=0 because another song has the name (replace was 0)
 };
-// 1 + 2 + 1 + 1 + 24 = 29 bytes
+// 1 + 2 + 1 + 1 + 24 + 1 = 30 bytes
 
 // ── New song (client → server) ────────────────────────────────────────────
 // Asks the server to call initSong() on srvActiveBuf so its in-memory

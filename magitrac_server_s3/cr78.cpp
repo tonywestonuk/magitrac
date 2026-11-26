@@ -41,9 +41,15 @@ static const float MIX_DB[CR_COUNT] = {
     0, 0, -4, -5, -4, -9, -6, -12, -12, -11, -4, -5, -4, -4,
 };
 static const float KICK_PEAK = 0.6f;
-static const float RAW_PEAK[CR_COUNT] = {   // test_cr78 --fit
+// The noisy voices peak differently at each rate, so a fit per codec rate
+// (cr78Init picks by fs).  Refit both after changing a voice.
+static const float RAW_PEAK_32K[CR_COUNT] = {   // test_cr78 --fit
     1.4783f, 11.3317f, 0.2378f, 0.2732f, 0.4957f, 0.2509f, 0.0454f,
     3.3135f, 3.2691f, 2.3012f, 0.5088f, 0.2187f, 0.0478f, 0.5421f,
+};
+static const float RAW_PEAK_44K[CR_COUNT] = {   // -DTEST_FS=44100 test_cr78 --fit
+    1.4811f, 13.1593f, 0.2455f, 0.3745f, 0.5124f, 0.2825f, 0.0479f,
+    3.3280f, 3.2748f, 2.3008f, 0.5035f, 0.2142f, 0.0423f, 0.6263f,
 };
 
 // ── Building blocks ───────────────────────────────────────────────────────────
@@ -298,7 +304,8 @@ void cr78NoteOn(Cr78Voice& v, int inst, uint8_t note, uint8_t vel, const Cr78Sha
     // The accent (BA662 VCA) only takes over below 70%: above it the trigger
     // voltage carries the velocity on its own.
     float gainPart = (vn < 0.7f) ? vn * (1.0f / 0.7f) : 1.0f;
-    v.gain = powf(10.0f, MIX_DB[inst] / 20.0f) * KICK_PEAK / RAW_PEAK[inst] * gainPart;
+    const float* rawPeak = (d.fs > 38000.0f) ? RAW_PEAK_44K : RAW_PEAK_32K;
+    v.gain = powf(10.0f, MIX_DB[inst] / 20.0f) * KICK_PEAK / rawPeak[inst] * gainPart;
     // The KICK / SNARE / PERC level settings (hats, cymbal, maracas have none).
     if (inst == CR_BD) v.gain *= d.lvl[0];
     else if (inst == CR_SD) v.gain *= d.lvl[1];

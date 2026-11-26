@@ -451,11 +451,14 @@ void WiFiSettingsPage::applyAndSave() {
                         IPAddress(MAGI_SERVER_IP_0, MAGI_SERVER_IP_1,
                                   MAGI_SERVER_IP_2, MAGI_SERVER_IP_3),
                         IPAddress(255, 255, 255, 0));
+            WiFi.setScanMethod(WIFI_FAST_SCAN);
         } else {
             // External network: DHCP, as at boot.  (The fixed server-AP
-            // address would leave the client on the wrong subnet.)
+            // address would leave the client on the wrong subnet.)  Strongest
+            // access point, as at boot.
             WiFi.config(IPAddress((uint32_t)0), IPAddress((uint32_t)0),
                         IPAddress((uint32_t)0));
+            WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
         }
         WiFi.begin(_ssid, _psk);
         Serial.println("[WIFI] STA reconnecting with new creds");

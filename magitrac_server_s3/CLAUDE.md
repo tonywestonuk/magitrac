@@ -24,7 +24,10 @@ matches the protocol.  Land every server change here.
   and **G1 = host RX ← MIDI IN DIN** (verified by direct UART1 loopback
   on the physical module — the Grove cable wiring is opposite of the
   "G1=TX intuition").  Direct UART LL FIFO writes (`uart_ll_write_txfifo`
-  on `UART_NUM_1`) for low-latency MIDI out.
+  on `UART_NUM_1`) for low-latency MIDI out.  MIDI in is interrupt-woken:
+  no IDF UART driver, just our own RX interrupt (`midiRxIsr`) that wakes the
+  MIDI task the moment a byte lands; the task reads the FIFO and re-arms it
+  in `sequencerMidiWait()`, which otherwise sleeps to the next 1 ms tick.
 - **SD card** (CoreS3 base) — SPI on G36 (SCK) / G35 (MISO) / G37 (MOSI)
   / G4 (CS).  `SPI.begin(36, 35, 37, 4)` in `setup()` before
   `commandsInit()` so `SD.begin(4)` picks up the right bus.
@@ -41,10 +44,31 @@ client's `CLAUDE.md` for the full spec.  Server-side highlights:
   immediately — *zero latency* between key-down and MIDI-out.
 - BPM is **derived** from the time delta between `WAIT` snaps
   (`seqRecordSnap` / `seqCurrentBPM`); a `SYNC` snap realigns without
-  changing tempo.  Clamped to song's `minBPM`/`maxBPM`.
+  changing tempo.  Clamped to song's `minBPM`/`maxBPM`.  `seqAbsRow`
+  counts rows played, so the baseline survives loops, block-end nav and
+  key switches.  A key-change / key-table jump adds nothing: counting the
+  rows it left out read an on-the-beat switch just after a block end as a
+  whole extra pass (211 BPM, `test_sweet_dreams_riff_evenly_spaced`).
+  Only a seek/goto, the immediate queued switch and a WAIT timeout reset
+  `seqHaveLastSnap`.
+- With no WAIT left in the block, the search for a key no PASS/PASA took
+  carries on into the next pass, wherever the playhead is: if that pass's
+  first WAIT (any row) matches, it enters it (`seqPeekNextBlock` /
+  `seqEnterNextBlock`) and snaps to it.  The owner's rule — a PASA is how a song lets keys through
+  without restarting the bar; don't add a row window.  A jump to a cue
+  races there at infinite tempo (`seqRaceRows`): every row on the way
+  plays in order (the rest of the block first when the cue is in the next
+  pass), then the cue row, then the tempo is recalculated.  The owner's
+  spec — no collapsing or reordering of those rows, and STOP / tempo
+  cells on the way act.  Cost: MIDI DIN is ~0.32 ms a byte, so the cue
+  row sounds after everything queued ahead of it.  Cue cells past a
+  block's length (a shortened block keeps them) are ignored, and a key
+  that switched into a shorter block past its end races one row, as the
+  tick would.  `test_seq.cpp` has the follow-the-performer cases.
 - `seqWaiting=true` halts playback at a `WAIT` row until the performer
   resolves it.  On timeout — 500 ms for `WAIT`, 1 s for `WAT1`, 2 s for
-  `WAT2` — it returns to row 0 of the (possibly queued) block.
+  `WAT2` — it lets go of every sounding note and returns to row 0 of the
+  (possibly queued) block.
 - **Fumble rule — the last key counts.**  A key that takes effect opens a
   window of half a row.  A *different* key inside it is taken as what the
   performer meant: `seqOnPerformerNote()` puts the sequencer back to where it
@@ -73,6 +97,11 @@ functions:
   column in a pattern.  Called at start, resume, block transition,
   WAIT timeout and (forced) on song load.
 - `seqOnPerformerNote()` — performer snap + transpose + block-switch.
+- `sequencerStartPreview()` — the editors' loop of one pattern: one column
+  (column editor), or every drum column with `PREVIEW_COL_DRUMS` (drum
+  editor, mutes ignored) at the row time the client sends.  It keeps its own
+  row clock, reports each row over UDP (`MSG_PREVIEW_ROW`), and stops when
+  the link drops.  The client only draws — keep the timing here.
 
 The public control functions (`sequencerStart/Stop/Pause/Seek/Goto/…`) are
 safe to call from any task: each hands its work to the MIDI task and returns
@@ -163,6 +192,13 @@ do not re-add any of it unless the owner asks.
 - The active song lives in `srvActiveBuf` (PSRAM); the sequencer reads it
   from the MIDI task.  Code that rewrites it wholesale calls
   `quiesceSongReaders()` first and `commitActiveSong()` after.
+- The active song is a document: `srvActiveName` is its file (`""` for the
+  Untitled song it boots into, `srvUntitledSong()`), `srvActiveDirty` says
+  it has changes that file doesn't.  Patches, note-sets, un-named pushes and
+  AI results set it; `commitActiveSong()` (a load / new) and a successful
+  explicit save clear it.  It rides `MsgSongPushHeader.dirty` so the client
+  adopts it with every song.  An explicit save with `replace = 0` to a name
+  another song already has is refused with `MsgSaveResult.exists`.
 - A full-song push from the client is **staged** too: it streams into its
   own scratch buffer and replaces the active song only once complete, so a
   link drop mid-push leaves the current song playing.
@@ -192,7 +228,7 @@ do not re-add any of it unless the owner asks.
 | `test_sample_cache.cpp` | Host tests for that cache (mocks in `test_mocks/cache/`); build line in the file |
 | `SampleManifest.cpp/.h` | `/samples/samples.txt` — stable sample ids (a `#hi=` line stops a deleted sample's id being reused straight away); trim/loop/tune/level metadata (`trim.txt`).  The id table is rebuilt to one side and swapped in, so lookups never see it empty; `trim.txt` is read once at boot |
 | `test_manifest.cpp` | Host tests for the manifest (mocks in `test_mocks/manifest/`); build line in the file |
-| `drawbar_organ.cpp/.h` | Additive drawbar organ synth (own task, takes the codec while active).  Only one organ sound plays at a time, so they share one 24 KB **organ scratch area** in internal RAM (`OrganScratch`, a union with a member per sound that needs working space: CHOIR's wavetables, the 808's and CR78's state).  When the playing sound changes, `scratchClaim` runs that sound's `scratchSetup` before any of its notes start; a sound that needs space adds a member and a setup case.  The audio task reads the selected sound once per pass (`s_passType`/`s_passSel`) so the scratch area always belongs to the sound reading it.  **Swap store**: the sliders belong to the song, but each drawbar type and PROC sound keeps its last settings in `s_store` for when the performer swaps sound.  Only `organSwapSound` touches it: ORGAN_OP_SWAP saves the playing sound's settings into its slot, selects the new sound and loads its slot; ORGAN_OP_RECALL just loads (a song with no organ patch).  A slot is `ORGAN_SOUND_VALUES` (22) bytes; an NVS blob from the 14-a-slot days is carried over, the new values at their defaults.  Both answer with `MsgOrganSound`, sent from `commandsTick`.  Plain TYPE/PROCSEL (songs, sequencer) never touch the store.  Saved to NVS `organsnd` key `slots` by `organStoreTick` 3 s after a swap and only while the sequencer is stopped (flash writes stall the other core) |
+| `drawbar_organ.cpp/.h` | Additive drawbar organ synth (own task, takes the codec while active).  The task runs on core 1 below the MIDI task's priority: MIDI latency is untouched (the MIDI task preempts it on its tick), and `midiTx` sleeps rather than spins on a full FIFO so a long MIDI burst can't starve it.  The codec rate is one switch, `AUDIO_CODEC_RATE_HZ` in `audio_codec.h` (32 or 44.1 kHz; every sample count tuned at 32 kHz goes through `audioAt32k()`).  Only one organ sound plays at a time, so they share one 24 KB **organ scratch area** in internal RAM (`OrganScratch`, a union with a member per sound that needs working space: CHOIR's wavetables, the 808's and CR78's state).  When the playing sound changes, `scratchClaim` runs that sound's `scratchSetup` before any of its notes start; a sound that needs space adds a member and a setup case.  The audio task reads the selected sound once per pass (`s_passType`/`s_passSel`) so the scratch area always belongs to the sound reading it.  **Swap store**: the sliders belong to the song, but each drawbar type and PROC sound keeps its last settings in `s_store` for when the performer swaps sound.  Only `organSwapSound` touches it: ORGAN_OP_SWAP saves the playing sound's settings into its slot, selects the new sound and loads its slot; ORGAN_OP_RECALL just loads (a song with no organ patch).  A slot is `ORGAN_SOUND_VALUES` (22) bytes; an NVS blob from the 14-a-slot days is carried over, the new values at their defaults.  Both answer with `MsgOrganSound`, sent from `commandsTick`.  Plain TYPE/PROCSEL (songs, sequencer) never touch the store.  Saved to NVS `organsnd` key `slots` by `organStoreTick` 3 s after a swap and only while the sequencer is stopped (flash writes stall the other core) |
 | `proc_sounds.cpp/.h` | Procedural sounds for the organ's PROC type (REED, CHOIR, VOCODER, SYNTH, 808, CR78) |
 | `drum808.cpp/.h` | The 808 PROC sound: an analogue drum machine on the GM drum map, each drum built the way io-808 (a Web Audio TR-808 model) builds it.  What every voice shares (the six-square metal bank, noise, the filters before each drum's VCA) is worked out once per block; voices overlay `ProcVoiceState`, and its shared state and buffers live in the organ scratch area.  Note-offs do nothing, a closed hat chokes an open one, the performer's transpose skips it.  22 settings (`OrganSynth.h`, `organDrumParam`): the five sliders, nine more carried in the drawbar bytes, then `OrganPatch.drums` — snare and cymbal tone, cymbal decay, accent, five group levels, then kick, snare, mid and high tom tuning (slider 5 is the low tom; each tom tuning also moves its conga, as on the 808).  The audio task reads them through `drumParamRef` (`s_param`, `s_drawbar`, `s_drumMore`); the client sets one with ORGAN_OP_DRUM.  Stored as voice 9 |
 | `test_drum808.cpp` | Host test for `drum808.cpp` (every drum, the sliders, velocity, choke, the GM map, a two-bar beat); with a directory argument it writes each drum as a WAV to listen to.  Build line in the file |

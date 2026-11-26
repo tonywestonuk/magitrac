@@ -22,12 +22,14 @@ void sequencerGoto(uint8_t pattern, uint8_t row);  // position only; tick handle
 // song or an out-of-range pattern / row / col.
 void sequencerApplyNoteSet(uint8_t pattern, uint8_t row, uint8_t col, uint8_t note, uint8_t velocity, uint8_t effect, uint8_t param);
 
-// ── Column preview ───────────────────────────────────────────────────────────
-// Loop one column of one pattern at song bpm/speed for audition while editing.
-// Mutually exclusive with normal playback — entering preview stops the song,
-// and starting the song stops preview.  Performer-MIDI is ignored while
-// previewing.
-void sequencerStartPreview(uint8_t pattern, uint8_t col);
+// ── Preview loop ─────────────────────────────────────────────────────────────
+// Loop one pattern for audition while editing: one column, or every drum
+// column with col = PREVIEW_COL_DRUMS (the drum editor; mutes ignored).
+// rowMs 0 = the song's bpm/speed.  flags PREVIEW_KEEP_ROW on the loop already
+// playing only changes its tempo.  Mutually exclusive with normal playback —
+// entering preview stops the song, and starting the song stops preview.
+// Performer-MIDI is ignored while previewing.
+void sequencerStartPreview(uint8_t pattern, uint8_t col, uint16_t rowMs = 0, uint8_t flags = 0);
 void sequencerStopPreview();
 
 // ── Single-note audition ─────────────────────────────────────────────────────
@@ -84,6 +86,7 @@ void     sequencerSetBPM(uint16_t bpm);  // set live BPM immediately (e.g. from 
 void sequencerTick();
 void sequencerMidiClockTick();  // emit 24-PPQN MIDI clock at the live tempo (Song::flags gated)
 void sequencerPollMidiIn();  // call every MIDI-task iteration — reads performer MIDI in
+void sequencerMidiWait();    // the MIDI task's sleep: a MIDI byte or a request wakes it, else the next tick
 // The control functions above (start/stop/seek/queue/preview/audition/raw
 // MIDI…) are safe to call from any task: off the MIDI task they are handed to
 // it and return once run.  The MIDI task must call sequencerBindMidiTask()

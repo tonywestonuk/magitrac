@@ -90,7 +90,7 @@ static int16_t s_chFund[PROC_WT];
 // disc motor).  Two cascaded ~1 Hz one-poles on white noise give the slow
 // drift (±20 cents at the 95th percentile, matching the discs), one ~14 Hz
 // pole gives the fast jitter (±5 cents).  Advanced once per block by
-// procBlockTick; block rate = 32 kHz / 128 = 250 Hz.  NOTE: procBlockTick is
+// procBlockTick; block rate = 250 Hz (AUDIO_BLOCK_FRAMES, 4 ms).  NOTE: procBlockTick is
 // not called from the render loop at present, so s_chWowQ16 stays 0.
 static int32_t  s_chWowLp1 = 0, s_chWowLp2 = 0, s_chFlutLp = 0;
 static uint32_t s_chWowRng = 0x9E3779B9u;
@@ -98,7 +98,7 @@ static int32_t  s_chWowQ16 = 0;
 
 // CHOIR's ATTACK→SUSTAIN morph: blooms over ~300 ms (voices swelling in).
 static const int32_t CH_MORPH_INC =
-    (int32_t)(65536.0 * 128 /* BLOCK_FRAMES */ / (0.300 * AUDIO_CODEC_RATE_HZ));
+    (int32_t)(65536.0 * AUDIO_BLOCK_FRAMES / (0.300 * AUDIO_CODEC_RATE_HZ));
 
 int16_t* gProcTabA[PROC_SOUND_COUNT];   // PSRAM (procSoundsInit allocates)
 int16_t* gProcTabS[PROC_SOUND_COUNT];
@@ -234,7 +234,7 @@ void procNoteOn(int sound, ProcVoiceState& ps, float f0, const volatile int* par
         float r1 = 5.0f + 1.5f * (float)(ps.rng >> 24) / 255.0f;   // 5..6.5 Hz
         ps.rng = ps.rng * 1664525u + 1013904223u;
         float r2 = 5.0f + 1.5f * (float)(ps.rng >> 24) / 255.0f;
-        const float perBlock = 4294967296.0f * 128 /* BLOCK_FRAMES */ / AUDIO_CODEC_RATE_HZ;
+        const float perBlock = 4294967296.0f * AUDIO_BLOCK_FRAMES / AUDIO_CODEC_RATE_HZ;
         ps.lfoInc1 = (uint32_t)(r1 * perBlock);
         ps.lfoInc2 = (uint32_t)(r2 * perBlock);
         ps.lastBreath = -1;

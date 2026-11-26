@@ -20,7 +20,6 @@
 #include <assert.h>
 
 static uint32_t _mockMs = 0;
-uint32_t millis() { return _mockMs; }
 
 #include "test_mocks/Arduino.h"
 HardwareSerial Serial;
@@ -28,7 +27,11 @@ HardwareSerial midi;
 
 // Sketch-side functions that midi_player.cpp references but the test doesn't
 // exercise — stub them out so the link succeeds.
-void debugPrintf(const char* /*fmt*/, ...) {}
+static bool gDebugLog = false;   // a test can turn the server's log on
+void debugPrintf(const char* fmt, ...) {
+    if (!gDebugLog) return;
+    va_list ap; va_start(ap, fmt); printf("      "); vprintf(fmt, ap); va_end(ap);
+}
 // Sample player stub.  By default nothing is cached and the manifest is empty
 // (as before: SFX plays go nowhere).  A test sets _mockRamCached to make RAM
 // plays succeed and be recorded, _mockHaveFiles to make every sample id
@@ -118,6 +121,20 @@ bool      srvHasActive    = true;
 // The server has no TrackerData.cpp — midi_player.cpp only needs the .h types.
 #include "NoteGrid.cpp"
 #include "midi_player.cpp"
+#include "SongMigration.h"
+
+// Time.  With gMidiUsPerByte set, every MIDI byte sent takes that long, as on
+// the DIN cable (31250 baud: 320 us a byte).
+static uint32_t gMidiUsPerByte = 0;
+static uint64_t gMidiCostFrom  = 0;
+uint32_t millis() {
+    return _mockMs + (gMidiUsPerByte ? (uint32_t)((_mockUartTxTotal - gMidiCostFrom) * gMidiUsPerByte / 1000) : 0);
+}
+static void midiCost(uint32_t usPerByte) {
+    _mockMs = millis();                      // fold the time spent so far into the clock
+    gMidiUsPerByte = usPerByte;
+    gMidiCostFrom  = _mockUartTxTotal;
+}
 
 // ── Test infrastructure ───────────────────────────────────────────────────────
 static int gPassed = 0, gFailed = 0;
@@ -925,6 +942,33 @@ static void putNote(Song* song, uint8_t pat, uint8_t row, uint8_t col, uint8_t n
 // Tracker note → the MIDI note a column with no transpose sends.
 static uint8_t midiOf(uint8_t trackerNote) { return (uint8_t)(trackerNote + 11); }
 
+// Notes still sounding when a WAIT times out are let go with the reset, not
+// left ringing until the song next plays an OFF or a note on that channel.
+static void test_wait_timeout_silences_notes() {
+    printf("\ntest_wait_timeout_silences_notes\n");
+    Song* song = buildPlainSong();
+    const uint8_t C = makeNote(0, 4), D = makeNote(2, 4);
+    putNote(song, 0, 0, 1, C);
+    putNote(song, 0, 1, 2, D);
+    putNote(song, 0, 2, INPUT_COLUMN, makeNote(0, 4), EFFECT_WAIT);
+    _mockMs = 0;
+    sequencerStart();
+    txReset();
+    sequencerTick();                        // row 0: C on col 1
+    tickNextRow();                          // row 1: D on col 2
+    tickNextRow();                          // row 2: WAIT
+    CHECK(_test_isWaiting(),                               "halted at the row-2 WAIT");
+
+    _mockMs += 400; sequencerTick();
+    CHECK(noteOffs(0, midiOf(C)) == 0 && noteOffs(1, midiOf(D)) == 0,
+                                                           "notes ring while the WAIT waits");
+    _mockMs += 101; sequencerTick();
+    CHECK(!_test_isWaiting() && _test_getRow() == 0,       "timed out back to row 0");
+    CHECK(noteOffs(0, midiOf(C)) == 1 && noteOffs(1, midiOf(D)) == 1,
+                                                           "the timeout lets go of both notes");
+    sequencerStop();
+}
+
 // ── Scrub (tracker grid scrolled while stopped / held) ───────────────────────
 
 // Each scrubbed row sounds at once; a plain seek (a pad, before PLAY) doesn't;
@@ -1443,6 +1487,356 @@ static void test_sample_keys_play_the_sample_not_step_input() {
     sampleMockDone();
 }
 
+// Keys outside the song's MIDI-in range go to the forward channel (Song::flags
+// bits 1-5) instead of step input or cueing; the off follows its on.
+static bool txHas(const uint8_t* m, size_t n) {
+    for (size_t i = 0; i + n <= _mockUartTxLen; i++)
+        if (!memcmp(_mockUartTx + i, m, n)) return true;
+    return false;
+}
+// A "follow the performer" song: a MAJOR block (0) and a MINOR block (1), both
+// 16 rows looping with a WAIT on any key at waitRow only; C keeps/brings in
+// MAJOR, D brings in MINOR (keeping the row), both transposing to the key.
+static Song* buildFollowSong(uint8_t waitRow = 0) {
+    Song* song = buildPlainSong();
+    song->bpm = 120; song->minBPM = 30; song->maxBPM = 300;
+    song->midiInChannel = 0; song->midiInNoteMin = 0; song->midiInNoteMax = 127;
+    for (int p = 0; p < 2; p++) {
+        Pattern& pt = song->patterns[p];
+        pt.length = 16; pt.blockEndNav = 0;
+        pt.keyChangeMode = (uint8_t)KeyChangeMode::SAME_POS;
+        putNote(song, p, waitRow, INPUT_COLUMN, NOTE_ANY, EFFECT_WAIT);
+        putNote(song, p, 4, 1, makeNote(0, 4));
+        pt.inputNotes[0].switchMode = p == 0 ? BlockSwitch::STAY : BlockSwitch::SAME_POS;
+        pt.inputNotes[0].switchTarget = 0;
+        pt.inputNotes[2].switchMode = p == 1 ? BlockSwitch::STAY : BlockSwitch::SAME_POS;
+        pt.inputNotes[2].switchTarget = 1;
+        pt.inputNotes[0].transposeAction = TransposeAction::NOTE;
+        pt.inputNotes[2].transposeAction = TransposeAction::NOTE;
+    }
+    return song;
+}
+static void runUntil(uint32_t at) { while (_mockMs < at) { _mockMs += 5; sequencerTick(); } }
+static void tap(uint8_t note) { midiInNoteOn(note, 100); midiInNoteOff(note); }
+
+// Changing chord (= block) every bar must still let the bass notes set the
+// tempo: the bar runs on through a switch that keeps the row.
+static void test_tempo_follows_through_chord_changes() {
+    printf("\ntest_tempo_follows_through_chord_changes\n");
+    buildFollowSong();
+    _mockMs = 1000; sequencerStart(); sequencerTick();
+    const uint8_t keys[] = { 48, 50, 48, 50 };          // C D C D, a bar every 2.5 s = 96 BPM
+    for (int k = 0; k < 4; k++) { runUntil(1000 + k * 2500); tap(keys[k]); }
+    CHECK(sequencerCurrentBPM() == 96, "a chord change every bar: the tempo follows (96 BPM)");
+    CHECK(_test_getPattern() == 1,     "…and D brought in the minor block");
+    sequencerStop();
+}
+
+// Playing ahead of the band: a downbeat in the last beat of the bar is an early
+// hit on the WAIT that starts the next pass — it goes there at once, and the
+// tempo rises to the performer's.
+static void test_early_downbeat_takes_the_next_pass() {
+    printf("\ntest_early_downbeat_takes_the_next_pass\n");
+    buildFollowSong();
+    _mockMs = 1000; sequencerStart(); sequencerTick();
+    tap(48);                                            // starts the band, 120 BPM: a bar = 2 s
+    runUntil(1000 + 1600);                              // 1.6 s later: row 12-13 of 16
+    CHECK(_test_getRow() >= 12 && !_test_isWaiting(), "the band is in the last beat of the bar");
+    tap(48);
+    CHECK(_test_getRow() == 1 && _test_getPattern() == 0, "early downbeat: row 0 of the next pass played");
+    CHECK(sequencerCurrentBPM() == 150,                   "…and the tempo is the performer's (150 BPM)");
+    runUntil(1000 + 3200);
+    tap(50);                                            // early again, with a chord change
+    CHECK(_test_getRow() == 1 && _test_getPattern() == 1, "an early D: row 0 of the minor block");
+    CHECK(sequencerCurrentBPM() == 150,                   "…tempo held at 150 across the switch");
+    sequencerStop();
+}
+
+// With no WAIT left in the block, a key anywhere in the bar starts the next
+// pass.  The bar it cut short counts in full (clamped to maxbpm), and the
+// next bar sets the tempo again.
+static void test_mid_bar_key_restarts_the_bar() {
+    printf("\ntest_mid_bar_key_restarts_the_bar\n");
+    buildFollowSong();
+    _mockMs = 1000; sequencerStart(); sequencerTick();
+    tap(48);
+    runUntil(1000 + 800);                               // row ~6
+    tap(50);
+    CHECK(_test_getPattern() == 1 && _test_getRow() == 1, "mid-bar D: row 0 of the minor block played");
+    CHECK(sequencerCurrentBPM() == 300,                   "…the cut-short bar reads as fast, clamped to maxbpm");
+    runUntil(1000 + 800 + 1000);                        // the band waits at row 0 for this one
+    tap(48);
+    CHECK(sequencerCurrentBPM() == 240, "the next bar sets the tempo again (a bar in 1 s = 240 BPM)");
+    sequencerStop();
+}
+
+// The search carries on into the next pass to its first WAIT, wherever it is:
+// with the WAIT on row 2, a key after it loops round and lands on row 2.
+static void test_next_pass_wait_not_on_row_0() {
+    printf("\ntest_next_pass_wait_not_on_row_0\n");
+    buildFollowSong(2);
+    _mockMs = 1000; sequencerStart(); sequencerTick();
+    runUntil(1000 + 500);
+    CHECK(_test_getRow() == 2 && _test_isWaiting(), "the band waits on the row-2 WAIT");
+    tap(48);
+    CHECK(_test_getRow() == 3, "released");
+    runUntil(1000 + 500 + 1000);                        // row ~10
+    CHECK(_test_getRow() > 3 && !_test_isWaiting(), "the band is past the WAIT");
+    tap(48);
+    CHECK(_test_getPattern() == 0 && _test_getRow() == 3, "looped round to the next pass's row-2 WAIT and played it");
+    CHECK(sequencerCurrentBPM() == 240,                  "…a whole bar counted (16 rows in 1 s = 240 BPM)");
+    runUntil(1000 + 500 + 1000 + 1000);
+    tap(50);
+    CHECK(_test_getPattern() == 1 && _test_getRow() == 3, "with a chord change: row-2 WAIT of the minor block");
+    sequencerStop();
+}
+
+// A key jumping to a WAIT races there at infinite tempo: every row on the way
+// plays, in order — the rest of the block, then the next pass up to the WAIT —
+// and the WAIT row last.
+static void test_rows_on_the_way_play_in_order() {
+    printf("\ntest_rows_on_the_way_play_in_order\n");
+    Song* song = buildFollowSong(2);
+    song->columns[3].midiChannel = 3;  song->columns[3].volume = 100;
+    const uint8_t T = makeNote(7, 3), A = makeNote(9, 3), B = makeNote(11, 3),
+                  Cn = makeNote(0, 4), E = makeNote(4, 4);
+    putNote(song, 0, 13, 2, T);                           // the rest of this block
+    putNote(song, 0, 0, 2, A);                            // the next pass, row 0
+    putNote(song, 0, 0, 3, B); putNote(song, 0, 1, 3, Cn); // two on one column: both, in order
+    putNote(song, 0, 2, 1, E);                            // the WAIT row
+    auto midi = [](uint8_t n) { return (uint8_t)(n + TRACKER_TO_MIDI_OFFSET); };
+    auto at = [](const uint8_t* m, size_t n) -> int {
+        for (size_t i = 0; i + n <= _mockUartTxLen; i++) if (!memcmp(_mockUartTx + i, m, n)) return (int)i;
+        return -1; };
+    _mockMs = 1000; sequencerStart(); sequencerTick();
+    runUntil(1000 + 500);
+    tap(48);
+    runUntil(1000 + 500 + 1000);                        // row ~10
+    _mockUartTxLen = 0;
+    tap(48);
+    CHECK(_test_getRow() == 3, "looped round to the row-2 WAIT");
+    uint8_t t[] = { midi(T), 100 }, a[] = { midi(A), 100 }, b[] = { midi(B), 100 },
+            c[] = { midi(Cn), 100 }, e[] = { midi(E), 100 };
+    CHECK(at(t, 2) >= 0,                               "the rest of the block played");
+    CHECK(at(a, 2) > at(t, 2),                          "…then row 0 of the next pass");
+    CHECK(at(b, 2) > at(t, 2) && at(c, 2) > at(b, 2),   "…then row 1, each note in its turn");
+    CHECK(at(e, 2) > at(c, 2) && at(e, 2) > at(a, 2),   "the WAIT row last");
+    CHECK(sequencerCurrentBPM() == 240,                 "…and the tempo from the whole bar (240 BPM)");
+    sequencerStop();
+}
+
+// A key that switches (keeping the row) into a shorter block can land past its
+// end.  The race to the next pass's WAIT must still be a handful of rows.
+static void test_race_from_past_the_end_of_a_shorter_block() {
+    printf("\ntest_race_from_past_the_end_of_a_shorter_block\n");
+    Song* song = buildFollowSong();
+    song->patterns[0].length = 32;                      // block 1 stays 16 rows
+    _mockMs = 1000; sequencerStart(); sequencerTick();
+    tap(48);
+    runUntil(1000 + 2600);                              // row ~20 of 32
+    CHECK(_test_getRow() >= 16 && _test_getPattern() == 0, "the band is past row 16 of the long block");
+    uint32_t abs0 = _test_getAbsRow();
+    _mockUartTxLen = 0;
+    tap(50);                                            // D: the 16-row minor block, same row
+    CHECK(_test_getPattern() == 1 && _test_getRow() == 1, "row 0 of the minor block's next pass played");
+    CHECK(_test_getAbsRow() - abs0 <= 3,                  "…after one row, not thousands");
+    sequencerStop();
+}
+
+// A WAIT left beyond a block's length (the block was shortened) is not a cue:
+// the playhead never gets there.
+static void test_cue_beyond_the_block_length_is_ignored() {
+    printf("\ntest_cue_beyond_the_block_length_is_ignored\n");
+    Song* song = buildFollowSong();
+    putNote(song, 0, 20, INPUT_COLUMN, NOTE_ANY, EFFECT_WAIT);   // block 0 is 16 rows
+    _mockMs = 1000; sequencerStart(); sequencerTick();
+    tap(48);
+    runUntil(1000 + 1250);                              // row ~10
+    tap(48);
+    CHECK(_test_getPattern() == 0 && _test_getRow() == 1, "went round to the row-0 WAIT, not to row 20");
+    sequencerStop();
+}
+
+// Cells on the way act as they would at any tempo: a STOP stops the song.
+static void test_stop_on_the_way_stops_the_song() {
+    printf("\ntest_stop_on_the_way_stops_the_song\n");
+    Song* song = buildFollowSong();
+    putNote(song, 0, 13, 1, NOTE_EMPTY, 0xFF, 0xFF);
+    _mockMs = 1000; sequencerStart(); sequencerTick();
+    tap(48);
+    runUntil(1000 + 1250);                              // row ~10
+    CHECK(_test_isRunning(), "playing");
+    tap(48);                                            // races through row 13
+    CHECK(!_test_isRunning(), "the STOP on the way stopped the song");
+}
+
+// ── A real song: Sweet Dreams (test_data/SWEETDR.mgt) ────────────────────────
+// Block 0 waits on any key at rows 0/4/8/12, block 1 on G# and block 2 on G;
+// G# and G switch to the top of blocks 1 and 2, C back to block 0.  The riff
+// C C C C G# G# G G played dead evenly must come out evenly.
+static bool loadSongFile(const char* path) {
+    File f; f.fp = fopen(path, "rb");
+    if (!f.fp) return false;
+    memset(srvActiveBuf, 0, sizeof(_srvBufStore));
+    SongFileHeader* hdr = (SongFileHeader*)srvActiveBuf;
+    bool ok = f.read((uint8_t*)hdr, sizeof(*hdr)) == (int)sizeof(*hdr) &&
+              songReadAnyVersion(f, hdr->version, (Song*)(srvActiveBuf + sizeof(SongFileHeader)), nullptr);
+    fclose(f.fp);
+    return ok;
+}
+
+struct OutNote { uint32_t t; uint8_t ch, note; };
+static OutNote gOut[2048];
+static int     gOutN = 0;
+static size_t  gOutScan = 0;
+static uint8_t gOutStatus = 0;
+static void captureOut() {                      // note-ons sent since the last call, stamped now
+    for (; gOutScan < _mockUartTxLen; gOutScan++) {
+        uint8_t b = _mockUartTx[gOutScan];
+        if (b >= 0xF8) continue;                // clock
+        if (b & 0x80) { gOutStatus = b; continue; }
+        if ((gOutStatus & 0xF0) == 0x90 && gOutScan + 1 < _mockUartTxLen) {
+            uint8_t vel = _mockUartTx[gOutScan + 1];
+            if (vel && gOutN < 2048) gOut[gOutN++] = { millis(), (uint8_t)(gOutStatus & 0x0F), b };
+            gOutScan++;
+        } else if ((gOutStatus & 0xE0) == 0x80 || (gOutStatus & 0xF0) == 0xB0) {
+            gOutScan++;                         // 2-byte messages: skip the second byte
+        }
+    }
+}
+
+// Plays the riff 3 times at `bpm` with each key up to `jitter` ms early or late
+// (a fixed pseudo-random pattern); returns how many SYNTH 1 gaps were off.
+static int playSweetDreams(uint32_t bpm, int jitter, bool log, uint32_t usPerByte = 0, int tolPct = 30,
+                           int skip = 0) {
+    if (!loadSongFile("test_data/SWEETDR.mgt")) { CHECK(false, "test_data/SWEETDR.mgt loads"); return -1; }
+    _mockUartTxLen = 0; gOutN = 0; gOutScan = 0; gOutStatus = 0;
+    const uint32_t Q = 4 * 6 * 2500 / bpm;
+    const uint8_t  riff[8] = { 36, 36, 36, 36, 44, 44, 43, 43 };
+    _mockMs = 1000; midiCost(0); sequencerStart(); sequencerTick();
+    midiCost(usPerByte);
+    const uint32_t t0 = millis() + 200;
+    gDebugLog = log;
+    uint32_t seed = 12345;
+    for (int k = 0; k < 24; k++) {
+        seed = seed * 1103515245u + 12345u;
+        int j = jitter ? (int)((seed >> 16) % (2 * jitter + 1)) - jitter : 0;
+        uint32_t at = t0 + k * Q + j;
+        while (millis() < at) { _mockMs++; sequencerTick(); captureOut(); }
+        midiInNoteOn(riff[k % 8], 100); captureOut();
+        midiInNoteOff(riff[k % 8]);
+    }
+    while (millis() < t0 + 24 * Q) { _mockMs++; sequencerTick(); captureOut(); }
+    gDebugLog = false;
+    sequencerStop();
+    midiCost(0);
+
+    // SYNTH 1 (MIDI channel 1) plays every other row: an eighth note apart.
+    int bad = 0, n = 0; uint32_t prev = 0;
+    printf("    %u BPM, +-%d ms, %u us/byte: SYNTH 1 gaps (an eighth = %u):", bpm, jitter, usPerByte, Q / 2);
+    for (int i = 0; i < gOutN; i++) {
+        if (gOut[i].ch != 0) continue;
+        if (n++) {
+            uint32_t gap = gOut[i].t - prev;
+            bool off = gap < Q / 2 * (100 - tolPct) / 100 || gap > Q / 2 * (100 + tolPct) / 100;
+            if (n <= skip + 1) off = false;   // the band hasn't heard the performer's tempo yet
+            printf(off ? " [%u]" : " %u", gap);
+            if (off) bad++;
+        }
+        prev = gOut[i].t;
+    }
+    printf("\n");
+    if (n < 40) return 99;
+    return bad;
+}
+
+static void test_sweet_dreams_riff_evenly_spaced() {
+    printf("\ntest_sweet_dreams_riff_evenly_spaced\n");
+    const uint32_t bpms[] = { 130, 120, 140 };
+    const int      jit[]  = { 0, 10, 25 };
+    for (uint32_t b : bpms) for (int j : jit) {
+        int bad = playSweetDreams(b, j, false);
+        char msg[80]; snprintf(msg, sizeof msg, "%u BPM, keys +-%d ms: SYNTH 1 evenly spaced (within 30%%)", b, j);
+        CHECK(bad == 0, msg);
+    }
+    // MIDI takes real time to send (320 us a byte).  Keys dead on the beat at a
+    // tempo that isn't a whole BPM: the band's eighths stay even.
+    CHECK(playSweetDreams(127, 0, false, 320, 3, 2) == 0, "MIDI at cable speed: eighths even to 3% (after the first beat)");
+}
+
+// A PASA covering the bar keeps mid-bar keys from restarting it: a chord change
+// keeps the groove's place, and only a key after the PASA starts the next pass.
+static void test_pasa_keeps_mid_bar_keys_in_the_groove() {
+    printf("\ntest_pasa_keeps_mid_bar_keys_in_the_groove\n");
+    Song* song = buildFollowSong();
+    putNote(song, 0, 11, INPUT_COLUMN, NOTE_ANY, EFFECT_PASA);
+    putNote(song, 1, 11, INPUT_COLUMN, NOTE_ANY, EFFECT_PASA);
+    _mockMs = 1000; sequencerStart(); sequencerTick();
+    tap(48);
+    runUntil(1000 + 800);                               // row ~6
+    uint8_t row = _test_getRow();
+    tap(50);
+    CHECK(_test_getPattern() == 1 && _test_getRow() == row, "mid-bar D under the PASA: minor block, same row");
+    runUntil(1000 + 1600);                              // row 12-13, past the PASA
+    tap(48);
+    CHECK(_test_getPattern() == 0 && _test_getRow() == 1, "after the PASA: row 0 of the next pass");
+    CHECK(sequencerCurrentBPM() == 150,                   "…and the early bar sets the tempo (150 BPM)");
+    sequencerStop();
+}
+
+// Rows raced through on the way to a WAIT count in the tempo: a half-bar early
+// hit on a mid-block WAIT sets the new tempo in one go.
+static void test_forward_snap_counts_skipped_rows() {
+    printf("\ntest_forward_snap_counts_skipped_rows\n");
+    Song* song = buildFollowSong();
+    putNote(song, 0, 8, INPUT_COLUMN, NOTE_ANY, EFFECT_WAIT);
+    _mockMs = 1000; sequencerStart(); sequencerTick();
+    tap(48);
+    runUntil(1000 + 800);                               // half a bar at 150 BPM; the band is at row ~6
+    tap(48);
+    CHECK(_test_getRow() == 9,          "snapped forward to the row-8 WAIT");
+    CHECK(sequencerCurrentBPM() == 150, "tempo 150 straight away (skipped rows counted)");
+    sequencerStop();
+}
+
+static void test_forward_notes_outside_the_range() {
+    printf("\ntest_forward_notes_outside_the_range\n");
+    Song* song = buildPlainSong();
+    sampleMockReset();
+    song->midiInChannel = 1;
+    song->midiInNoteMin = 48; song->midiInNoteMax = 72;
+    song->flags = SONG_FLAG_MIDI_CLOCK;
+    CHECK(songFwdChannel(*song) == 0,            "older songs (flag bits 1-5 clear) forward nothing");
+
+    _mockUartTxLen = 0;
+    midiInNoteOn(30, 90);
+    CHECK(_mockUartTxLen == 0 && gStepInCalls == 1, "OFF: an out-of-range key is step input as before");
+
+    songSetFwdChannel(*song, 11);
+    CHECK(songFwdChannel(*song) == 11 && (song->flags & SONG_FLAG_MIDI_CLOCK), "channel 11 stored beside the MIDI clock bit");
+    _mockUartTxLen = 0;
+    midiInNoteOn(30, 5);
+    { uint8_t m[] = { 0x9A, 30, 5 }; CHECK(txHas(m, 3), "below the range: out on channel 11, even played softly"); }
+    CHECK(gStepInCalls == 1,                     "…and not step input");
+    _mockUartTxLen = 0;
+    midiInNoteOn(60, 90);
+    CHECK(_mockUartTxLen == 0 && gStepInCalls == 2, "in range: not forwarded, step input as before");
+    midiInNoteOn(100, 90);
+    { uint8_t m[] = { 100, 90 }; CHECK(txHas(m, 2), "above the range: forwarded too"); }
+    { uint8_t m[] = { 0x91, 31, 90 }; midiIn(m, 3); }
+    { uint8_t m[] = { 31, 90 }; CHECK(!txHas(m, 2), "another MIDI-in channel: not forwarded"); }
+
+    songSetFwdChannel(*song, 0);                 // setting changed while 30 is held
+    _mockUartTxLen = 0;
+    midiInNoteOff(30);
+    { uint8_t m[] = { 30, 0 };   // running status: channel 11's note-on was the last status out
+      CHECK(_mockUartTxLen == 2 && txHas(m, 2), "the release still goes to channel 11"); }
+    _mockUartTxLen = 0;
+    midiInNoteOff(30);
+    CHECK(_mockUartTxLen == 0,                   "a second release sends nothing");
+    sampleMockDone();
+}
+
 // The lease runs out by itself if the client stops renewing it.
 static void test_sample_keys_lease_expires() {
     printf("\ntest_sample_keys_lease_expires\n");
@@ -1898,6 +2292,73 @@ static void test_fumble_e_f_g_lands_on_g_block() {
     fumbleEFG(true,  GFE, 0, "G, F, E where E resolves block A's cue → block A (E was last)");
 }
 
+// ── Preview loop (the editors) ───────────────────────────────────────────────
+
+// The drum editor's loop, played by the server: every drum column's hit on a
+// row sounds (muted ones too — the editor shows no mutes), a melodic column
+// stays silent, rows keep the time given however long the MIDI takes, and a
+// retime keeps the loop's place.
+static void test_drum_preview_loop() {
+    printf("\ntest_drum_preview_loop\n");
+    Song* song = buildPlainSong();                          // col 1 = ch 1, col 2 = ch 2
+    song->columns[3].midiChannel = DRUM_MIDI_CHANNEL; song->columns[3].volume = 100;
+    song->columns[4].midiChannel = DRUM_MIDI_CHANNEL; song->columns[4].volume = 100;
+    song->columns[4].mute = 1;
+    const uint8_t KICK = 36 - 11, SNARE = 38 - 11, C = makeNote(0, 4);
+    putNote(song, 0, 0, 3, KICK);
+    putNote(song, 0, 0, 4, SNARE);
+    putNote(song, 0, 0, 1, C);
+    putNote(song, 0, 2, 3, KICK);
+    _mockMs = 0;
+    sequencerStop();
+    txReset();
+    midiCost(320);                                           // DIN speed: rows cost time
+
+    sequencerStartPreview(0, PREVIEW_COL_DRUMS, 100);
+    sequencerTick();
+    CHECK(noteOns(9, 36) == 1 && noteOns(9, 38) == 1,        "both drum hits on row 0 sound, the muted one too");
+    CHECK(noteOns(0, midiOf(C)) == 0,                        "the melodic column is not in the drum loop");
+    CHECK(seqPreviewNextMs == 100,                           "the next row is due 100 ms after the last, MIDI time included");
+
+    _mockMs = 100; gMidiCostFrom = _mockUartTxTotal; sequencerTick();   // row 1
+    _mockMs = 200; gMidiCostFrom = _mockUartTxTotal; sequencerTick();   // row 2
+    CHECK(noteOns(9, 36) == 2,                               "row 2's kick plays on time");
+    CHECK(seqPreviewRow == 3,                                "the loop is at row 3");
+
+    sequencerStartPreview(0, PREVIEW_COL_DRUMS, 50, PREVIEW_KEEP_ROW);
+    CHECK(seqPreview && seqPreviewRow == 3 && seqPreviewRowMs == 50,
+                                                             "a retime keeps the loop's place");
+    _mockMs = 300; gMidiCostFrom = _mockUartTxTotal; sequencerTick();   // row 3, then 50 ms rows
+    CHECK(seqPreviewNextMs == 350,                           "...and the new tempo takes over");
+
+    sequencerStopPreview();
+    CHECK(!seqPreview,                                       "STOP ends the loop");
+    sequencerStartPreview(0, PREVIEW_COL_DRUMS, 50, PREVIEW_KEEP_ROW);
+    CHECK(seqPreview && seqPreviewRow == 0,                  "a retime with no loop playing starts one from the top");
+    sequencerStopPreview();
+    midiCost(0);
+}
+
+// The organ as a drum machine: the loop grabs it and plays its drum columns.
+static void test_drum_preview_loop_on_the_organ() {
+    printf("\ntest_drum_preview_loop_on_the_organ\n");
+    Song* song = buildPlainSong();
+    song->organ.flags = 1;
+    song->organ.voice = ORGAN_VOICE_808;
+    song->columns[3].midiChannel = ORGAN_CHANNEL;
+    putNote(song, 0, 0, 3, 36 - 11);
+    _mockMs = 0;
+    sequencerStop();
+    _mockOrganActive = false;
+    int before = _mockOrganOnCount;
+    sequencerStartPreview(0, PREVIEW_COL_DRUMS, 100);
+    sequencerTick();
+    CHECK(_mockOrganActive,                                  "the loop takes the organ");
+    CHECK(_mockOrganOnCount == before + 1,                   "the organ drum column's hit plays");
+    sequencerStopPreview();
+    CHECK(!_mockOrganActive,                                 "STOP hands the organ back");
+}
+
 int main() {
     printf("=== Sequencer WAIT/SYNC unit tests ===\n");
     test_wait_resolves_current_row_only();
@@ -1920,6 +2381,7 @@ int main() {
     test_avrg_keeps_only_last_4();
     test_transpose_applied_unconditionally();
     test_wait_timeout_resets_to_top();
+    test_wait_timeout_silences_notes();
     test_row_clock_survives_millis_wrap();
     test_snap_cooldown_survives_millis_wrap();
     test_noteset_unplayed_row_plays();
@@ -1932,6 +2394,8 @@ int main() {
     test_organ_steps_aside_for_samples();
     test_wait_on_last_row_then_next_pass_plays();
     test_block_switch_inside_cooldown_plays_new_block();
+    test_drum_preview_loop();
+    test_drum_preview_loop_on_the_organ();
     test_same_block_restart_bounce_is_ignored();
     test_fumble_last_key_counts_stray_switch_then_real_key();
     test_fumble_last_key_counts_real_key_then_switch();
@@ -1944,6 +2408,18 @@ int main() {
     test_pan_effect_on_organ_columns();
     test_sample_keys_play_the_sample_not_step_input();
     test_sample_keys_lease_expires();
+    test_forward_notes_outside_the_range();
+    test_tempo_follows_through_chord_changes();
+    test_early_downbeat_takes_the_next_pass();
+    test_mid_bar_key_restarts_the_bar();
+    test_pasa_keeps_mid_bar_keys_in_the_groove();
+    test_next_pass_wait_not_on_row_0();
+    test_rows_on_the_way_play_in_order();
+    test_race_from_past_the_end_of_a_shorter_block();
+    test_cue_beyond_the_block_length_is_ignored();
+    test_stop_on_the_way_stops_the_song();
+    test_sweet_dreams_riff_evenly_spaced();
+    test_forward_snap_counts_skipped_rows();
     test_sample_keys_and_pads_over_a_running_song();
     test_key_release_does_not_cut_a_song_stream();
     test_streamed_keys_fall_back_to_a_held_key();

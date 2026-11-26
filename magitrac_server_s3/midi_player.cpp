@@ -9,7 +9,9 @@
 #include "debug_log.h"
 #include "hal/uart_ll.h"
 #ifdef ARDUINO
-#include "driver/uart.h"   // IDF UART driver — used only to configure the peripheral
+#include "driver/uart.h"   // IDF UART API — used only to configure the peripheral
+#include "esp_intr_alloc.h"
+#include "soc/uart_periph.h"   // uart_periph_signal[].irq
 #endif
 #include "SamplePlayer.h"
 #include "SampleManifest.h"
@@ -191,13 +193,16 @@ static void (*seqMidiNoteInCallback)(uint8_t midiNote, uint8_t velocity) = nullp
 static void (*seqRawNoteCallback)(bool on, uint8_t midiNote, uint8_t velocity) = nullptr;
 
 // ── Preview state ─────────────────────────────────────────────────────────────
-// Single-column looping audition for the column-note editor.  Mutually
-// exclusive with normal playback.  Performer-MIDI is ignored while active.
+// Looping audition of one pattern for the editors: one column (column-note
+// editor) or every drum column (drum editor, seqPreviewCol PREVIEW_COL_DRUMS).
+// Mutually exclusive with normal playback.  Performer-MIDI is ignored while
+// active.
 static bool     seqPreview         = false;
 static uint8_t  seqPreviewPat      = 0;
 static uint8_t  seqPreviewCol      = 0;
 static uint8_t  seqPreviewRow      = 0;
 static uint32_t seqPreviewNextMs   = 0;
+static uint16_t seqPreviewRowMs    = 0;     // 0 = the song's bpm/speed
 static void   (*seqPreviewRowCallback)(uint8_t row) = nullptr;
 
 // ── Audition state ────────────────────────────────────────────────────────────
@@ -236,17 +241,45 @@ static uint8_t  seqOutStatus = 0;
 // quiesceSongReaders() and onMagiLinkSaveHeader() in commands_server.ino.
 static volatile bool seqSongReaderBusy = false;
 
-// Direct UART TX — write a byte straight to the hardware FIFO, busy-waiting
-// only if the 128-byte FIFO is full (rare at MIDI rates).
+// Direct UART TX — write a byte straight to the hardware FIFO.  A full FIFO
+// (128 bytes, ~40 ms of MIDI) blocks the caller until a slot frees: that is
+// the back-pressure — no buffer, no early return.  It sleeps a tick instead
+// of spinning because the organ renders on this core below the MIDI task, and
+// a spin would starve it into a dropout; the FIFO can't run dry in a tick, so
+// the bytes leave exactly when they would have.
 static inline void midiTx(uint8_t b) {
-    while (uart_ll_get_txfifo_len(midiHw) == 0) {}
+    while (uart_ll_get_txfifo_len(midiHw) == 0) vTaskDelay(1);
     uart_ll_write_txfifo(midiHw, &b, 1);
 }
 
-// Bring up UART1 for MIDI without a HardwareSerial wrapper.  The IDF driver is
-// only used to configure the peripheral (clock, pins, framing); both RX and TX
-// then go through the uart_ll FIFO directly.  We silence the driver's RX
-// interrupts so its ISR never drains the FIFO out from under sequencerPollMidiIn.
+#ifdef ARDUINO
+// MIDI in wakes the MIDI task instead of waiting for its next 1 ms pass.  The
+// ISR only masks, acknowledges and wakes; the task reads the FIFO, then
+// re-arms the wake as it goes back to sleep (sequencerMidiWait).  FULL at a
+// threshold of 1 catches bytes as they land; TOUT (a few bit times of quiet)
+// covers a lone byte if FULL wants more than one.
+static const uint32_t MIDI_RX_WAKE = UART_INTR_RXFIFO_FULL | UART_INTR_RXFIFO_TOUT;
+static intr_handle_t         sMidiRxIntr   = nullptr;
+static volatile TaskHandle_t sMidiWakeTask = nullptr;   // the MIDI task, once bound
+
+static void IRAM_ATTR midiRxIsr(void*) {
+    uint32_t st = uart_ll_get_intsts_mask(midiHw);
+    // Overflow (the task was held off ~40 ms under a dense stream): what the
+    // IDF driver did — start the FIFO clean; running status resyncs.
+    if (st & UART_INTR_RXFIFO_OVF) uart_ll_rxfifo_rst(midiHw);
+    uart_ll_disable_intr_mask(midiHw, MIDI_RX_WAKE);
+    uart_ll_clr_intsts_mask(midiHw, st | MIDI_RX_WAKE);
+    BaseType_t woke = pdFALSE;
+    if (sMidiWakeTask) vTaskNotifyGiveFromISR(sMidiWakeTask, &woke);
+    portYIELD_FROM_ISR(woke);
+}
+#endif
+
+// Bring up UART1 for MIDI without a HardwareSerial wrapper or the IDF driver:
+// the IDF calls only configure the peripheral (clock, pins, framing); both RX
+// and TX go through the uart_ll FIFO directly, and the only interrupt is our
+// own wake-up above (allocated here, so it runs on this core — core 1, the
+// MIDI task's).
 void sequencerMidiBegin(int rxPin, int txPin) {
 #ifdef ARDUINO
     uart_config_t cfg = {};
@@ -256,11 +289,19 @@ void sequencerMidiBegin(int rxPin, int txPin) {
     cfg.stop_bits  = UART_STOP_BITS_1;
     cfg.flow_ctrl  = UART_HW_FLOWCTRL_DISABLE;
     cfg.source_clk = UART_SCLK_XTAL;   // S3: APB-independent, no baud drift (matches Arduino HAL)
-    uart_driver_install((uart_port_t)MIDI_UART_NUM, 256, 0, 0, nullptr, 0);
     uart_param_config((uart_port_t)MIDI_UART_NUM, &cfg);
     uart_set_pin((uart_port_t)MIDI_UART_NUM, txPin, rxPin,
                  UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
-    uart_ll_disable_intr_mask(midiHw, UART_INTR_RXFIFO_FULL | UART_INTR_RXFIFO_TOUT);
+    uart_ll_disable_intr_mask(midiHw, UART_LL_INTR_MASK);
+    uart_ll_clr_intsts_mask(midiHw, UART_LL_INTR_MASK);
+    uart_ll_rxfifo_rst(midiHw);
+    uart_ll_set_rxfifo_full_thr(midiHw, 1);
+    uart_ll_set_rx_tout(midiHw, 4);                  // 4 bit times = 128 µs of quiet
+    if (!sMidiRxIntr &&
+        esp_intr_alloc(uart_periph_signal[MIDI_UART_NUM].irq, 0, midiRxIsr, nullptr, &sMidiRxIntr) != ESP_OK) {
+        Serial.println("[MIDI] RX interrupt NOT allocated — MIDI in falls back to the 1 ms poll");
+    }
+    uart_ll_ena_intr_mask(midiHw, UART_INTR_RXFIFO_OVF);   // the wake is armed by sequencerMidiWait
 #else
     (void)rxPin; (void)txPin;
 #endif
@@ -344,7 +385,7 @@ static void seqSendPan(uint8_t ch0, uint8_t value) {
 
 static inline uint32_t seqRowMs(const Song* s) {   // speed 0 would be a row every ms
     uint8_t speed = s->speed > 0 ? s->speed : 6;
-    return (uint32_t)speed * 2500UL / seqCurrentBPM;
+    return ((uint32_t)speed * 2500UL + seqCurrentBPM / 2) / seqCurrentBPM;   // rounded
 }
 
 // Clamp a tempo to the song's fumble-protection limits (20 / 400 if unset).
@@ -882,7 +923,26 @@ static void seqReposition(uint8_t targetRow) {
     seqNextNoteIdx = NOTE_NULL;   // all notes are before targetRow
 }
 
+static void seqPlayRowBody();
+// [ROW] log: one line per row played — when, where, how it got there (tick =
+// on time, race = on the way to a cue, cue = the cue row), and the notes sent.
+static const char* seqRowVia = "tick";
+static char        seqRowNotes[72];
+static uint8_t     seqRowNotesLen = 0;
+static void seqRowNote(uint8_t col, uint8_t note) {
+    if (seqRowNotesLen < sizeof(seqRowNotes) - 8)
+        seqRowNotesLen += snprintf(seqRowNotes + seqRowNotesLen, sizeof(seqRowNotes) - seqRowNotesLen,
+                                   " %u:%u", col, note);
+}
+
 static void seqPlayRow() {
+    seqRowNotesLen = 0; seqRowNotes[0] = 0;
+    seqPlayRowBody();
+    debugPrintf("[ROW] %lu %s b%u r%u bpm%u%s\n", (unsigned long)millis(), seqRowVia,
+                seqPattern, seqRow, seqCurrentBPM, seqRowNotes);
+}
+
+static void seqPlayRowBody() {
     const Song*    s   = seqSong();
     const uint16_t head = s->patterns[seqPattern].noteHead;
 
@@ -1044,6 +1104,7 @@ static void seqPlayRow() {
                 if (raw > 127) raw = 127;
                 uint8_t vel = (nn.velocity & 0x80) ? 100 : nn.velocity;
                 organNoteOn((uint8_t)raw, vel ? vel : 100, seqOrganPan[col]);
+                seqRowNote((uint8_t)col, (uint8_t)raw);
                 seqSetActive(col, (uint8_t)raw, SEQ_CHAN_ORGAN);   // route stop to the organ
                 continue;
             }
@@ -1089,6 +1150,7 @@ static void seqPlayRow() {
             midiTx(midiNote);
             midiTx(noteVel);
             seqSetActive(col, midiNote, midiCh);
+            seqRowNote((uint8_t)col, midiNote);
 
             // Retrigger: subdivide the row into `hits` evenly spaced
             // re-articulations.  Interval is anchored to the current row
@@ -1145,6 +1207,16 @@ static void seqApplyBlockEndNav(const Song* s, uint8_t nav) {
     }
 }
 
+// The block the current one will hand over to at its end, without going there.
+static uint8_t seqPeekNextBlock(const Song* s) {
+    if (seqQueuedPattern >= 0) return (uint8_t)seqQueuedPattern < seqNumPat(s) ? (uint8_t)seqQueuedPattern : 0;
+    uint8_t here = seqPattern;
+    seqApplyBlockEndNav(s, s->patterns[seqPattern].blockEndNav);
+    uint8_t next = seqPattern;
+    seqPattern = here;
+    return next;
+}
+
 // The current block has run out of rows: choose the next one (a queued block
 // wins once, otherwise the block's own end-of-block navigation), start it at
 // row 0, bring its patches up and put the note cursor on its first note.
@@ -1167,6 +1239,22 @@ static void seqEnterNextBlock(const Song* s) {
     seqReposition(0);
 }
 
+// A key jumping to a cue races there at infinite tempo: play the next `rows`
+// rows as the tick would, all at once, moving on to the next block at the end
+// of this one.  False if one of them was a STOP.
+static bool seqRaceRows(const Song* s, uint16_t rows) {
+    seqReposition(seqRow);
+    seqRowVia = "race";
+    while (rows--) {
+        seqPlayRow();
+        if (!seqRunning) { seqRowVia = "tick"; return false; }
+        seqAbsRow++;
+        if (++seqRow >= s->patterns[seqPattern].length) seqEnterNextBlock(s);
+    }
+    seqRowVia = "tick";
+    return true;
+}
+
 // ── BPM derivation ────────────────────────────────────────────────────────────
 static void seqRecordSnap(uint32_t now) {
     if (seqHaveLastSnap) {
@@ -1175,7 +1263,7 @@ static void seqRecordSnap(uint32_t now) {
 
         if (deltaRows > 0 && deltaMs > 50) {  // ignore jitter / double-hits
             const Song* s = seqSong();
-            uint32_t derived = ((uint32_t)s->speed * 2500UL * deltaRows) / deltaMs;
+            uint32_t derived = ((uint32_t)s->speed * 2500UL * deltaRows + deltaMs / 2) / deltaMs;   // rounded, not down
 
             seqCurrentBPM = (uint16_t)seqClampBpm(s, derived);
             seqPushBpmHistory(seqCurrentBPM);
@@ -1270,6 +1358,8 @@ static bool    seqKeyDbgTop     = false;
 static const char* const SEQ_PC_NAMES[12] = { "C","C#","D","D#","E","F","F#","G","G#","A","A#","B" };
 static const char* seqPcName(uint8_t pc) { return pc < 12 ? SEQ_PC_NAMES[pc] : "-"; }
 
+static uint16_t seqLastRaceRows = 0;   // for the [KEY] log
+
 static uint8_t seqPerformerNoteCore(uint8_t midiNote, uint32_t now,
                                     const SeqDecision* sameAs, SeqDecision* decided) {
     bool    did        = false;   // the playhead was moved (block switch / key-change jump)
@@ -1357,18 +1447,18 @@ static uint8_t seqPerformerNoteCore(uint8_t midiNote, uint32_t now,
         (seqLastSeenRow != 0xFF && seqRow < seqLastSeenRow)) {
         seqNoiseConsumedRow = 0xFF;
         seqLastSnapRow      = 0xFF;
-        // Snap baseline is meaningless across a discontinuity: deltaMs would
-        // span time from the old pattern but deltaRows only counts the few
-        // rows played in the new one, producing an artificially low BPM that
-        // makes row 0 of the new block crawl until the next genuine snap.
-        // Treat the next snap as a fresh baseline (no derivation).
-        seqHaveLastSnap = false;
     }
+    // The tempo is rows played between two snaps over the time between them
+    // (seqAbsRow counts every row played), so it carries on through a loop, a
+    // block-end move and any key switch.  A jump adds nothing: the key lands
+    // on the beat where the band is, so the rows it leaves out were never part
+    // of the bar being timed.
     seqLastSeenPat = seqPattern;
     seqLastSeenRow = seqRow;
 
     // Find the cue row to snap to (using updated seqPattern/seqTranspose).
     uint8_t cueRow = 0xFF;
+    uint8_t wrapTo = 0xFF;           // the cue is in the next pass, in this block
     bool    skipBpmUpdate = false;   // set for SYNC snaps (tempo is performer-locked elsewhere)
     if (seqWaiting) {
         // Halted — seqNextNoteIdx is parked at the WAIT node (tick peeked but didn't consume).
@@ -1396,6 +1486,7 @@ static uint8_t seqPerformerNoteCore(uint8_t midiNote, uint32_t now,
         // Already-consumed PASS markers are skipped so a subsequent same-pitch
         // note can still reach the WAIT.
         const Pattern& curPat = s->patterns[seqPattern];
+        bool     waitAhead = false;
         uint16_t head     = curPat.noteHead;
         uint16_t startIdx = NOTE_NULL;
         if (head != NOTE_NULL) {
@@ -1416,7 +1507,9 @@ static uint8_t seqPerformerNoteCore(uint8_t midiNote, uint32_t now,
             do {
                 if (!seqIdxOk(idx, steps)) break;
                 const NoteNode& nn = s->notePool[idx];
-                if (nn.col == INPUT_COLUMN && nn.note != NOTE_EMPTY) {
+                // Cells past the block's length (left over from a longer one)
+                // are never reached by the playhead, so they are not cues.
+                if (nn.col == INPUT_COLUMN && nn.note != NOTE_EMPTY && nn.row < curPat.length) {
                     bool pitchMatches;
                     if (nn.note == NOTE_ANY) {
                         pitchMatches = true;
@@ -1431,6 +1524,7 @@ static uint8_t seqPerformerNoteCore(uint8_t midiNote, uint32_t now,
                         // naturally; sequencerGoto can land past one though,
                         // hence the row guard.
                         if (nn.row >= seqRow) {
+                            waitAhead = true;
                             if (pitchMatches) cueRow = nn.row;
                             break;
                         }
@@ -1491,11 +1585,40 @@ static uint8_t seqPerformerNoteCore(uint8_t midiNote, uint32_t now,
                 idx = s->notePool[idx].next;
             } while (idx != startIdx);
         }
+        // No WAIT left in this block (and no PASS/PASA took the key): the
+        // search carries on into the next pass (this block again on a loop,
+        // or wherever its end goes) to its first WAIT.  Only that WAIT counts
+        // there.
+        if (cueRow == 0xFF && !waitAhead) {
+            uint8_t        next = seqPeekNextBlock(s);
+            const Pattern& np   = s->patterns[next];
+            uint16_t idx = np.noteHead, steps = 0;
+            if (idx != NOTE_NULL) {
+                do {
+                    if (!seqIdxOk(idx, steps)) break;
+                    const NoteNode& nn = s->notePool[idx];
+                    if (nn.row >= np.length) break;
+                    if (nn.col == INPUT_COLUMN && nn.note != NOTE_EMPTY && IS_WAIT_EFFECT(nn.effect)) {
+                        bool pitchMatches = nn.note == NOTE_ANY;
+                        if (!pitchMatches) {
+                            int semi = ((int)(nn.note - 1) % 12) + seqTranspose;
+                            pitchMatches = (uint8_t)((semi % 12 + 12) % 12) == pitchClass;
+                        }
+                        if (pitchMatches) {
+                            wrapTo = next;
+                            cueRow = nn.row;
+                        }
+                        break;
+                    }
+                    idx = s->notePool[idx].next;
+                } while (idx != np.noteHead);
+            }
+        }
     }
 
     // The decision is made; nothing has been played for this key yet.
     {
-        SeqDecision d = { seqPattern, cueRow,
+        SeqDecision d = { wrapTo != 0xFF ? wrapTo : seqPattern, cueRow,
                           (uint8_t)(cueRow == 0xFF ? seqRow : cueRow), seqTranspose };
         if (decided) *decided = d;
         if (cueRow == 0xFF && !did) return SEQ_NOTE_NONE;
@@ -1503,14 +1626,23 @@ static uint8_t seqPerformerNoteCore(uint8_t midiNote, uint32_t now,
         if (cueRow == 0xFF) return SEQ_NOTE_DID;      // switched block, no cue to play
     }
 
-    // Play MIDI first — zero overhead between snap detection and note output
-    seqRow               = cueRow;
-    seqReposition(cueRow);
+    // Play everything up to the cue (in the next pass when wrapTo is set).  A
+    // key that switched into a shorter block can be past its end: the tick
+    // plays that one row and moves on, and so does this.
+    uint16_t rows = cueRow > seqRow ? (uint16_t)(cueRow - seqRow) : 0;
+    if (wrapTo != 0xFF) {
+        uint8_t len = s->patterns[seqPattern].length;
+        rows = (uint16_t)((seqRow < len ? len - seqRow : 1) + cueRow);
+    }
+    seqLastRaceRows = rows;
+    if (!seqRaceRows(s, rows)) return SEQ_NOTE_DID;
+    seqLastSeenPat = seqPattern;
+    seqRowVia = "cue";
     seqPlayRow();
+    seqRowVia = "tick";
     seqNoiseConsumedRow  = 0xFF;   // new section starts after a WAIT/SYNC snap
     seqLastSnapRow       = seqRow; // anchor next walk to the post-snap row
     seqLastSeenRow       = seqRow; // keep lastSeen in sync with the post-snap row
-    uint32_t afterPlay   = millis();
 
     // BPM derivation after MIDI is out (uses pre-increment absRow).
     // SYNC-driven snaps skip this — tempo is set by WAITs only (Option C).
@@ -1531,7 +1663,10 @@ static uint8_t seqPerformerNoteCore(uint8_t midiNote, uint32_t now,
     if ((uint8_t)(cueRow + 1) >= s->patterns[seqPattern].length) seqEnterNextBlock(s);
     else                                                         seqRow = (uint8_t)(cueRow + 1);
     seqWaiting           = false;
-    seqNextRowMs         = afterPlay + rowMs;
+    // The cue row belongs to the moment the key came in, not to when its MIDI
+    // (and any race before it) finished going out: timing the next row from
+    // then would start every beat's rows that much behind the performer.
+    seqNextRowMs         = now + rowMs;
     if (seqRowCallback) seqRowCallback(seqPattern, seqRow);
     return SEQ_NOTE_DID;
 }
@@ -1574,10 +1709,11 @@ static void seqOnPerformerNote(uint8_t midiNote) {
         seqPosSave(after);                                   // where the earlier key left us
         seqPosRestore(seqFumbleBase);                        // …as if it had not been pressed
         SeqDecision d;
+        seqLastRaceRows = 0;
         uint8_t r = seqPerformerNoteCore(midiNote, now, &seqFumbleDecision, &d);
-        debugPrintf("[KEY] %s (fumble, judged from blk %u row %u, last key %s): change=%d top=%d -> %s, blk %u row %u\n",
-                    seqPcName(pc), seqFumbleBase.pattern, seqFumbleBase.row, seqPcName(seqKeyDbgLast),
-                    seqKeyDbgChanged, seqKeyDbgTop,
+        debugPrintf("[KEY] %lu %s (fumble, from b%u r%u, last %s): change=%d top=%d race=%u -> %s, b%u r%u\n",
+                    (unsigned long)now, seqPcName(pc), seqFumbleBase.pattern, seqFumbleBase.row, seqPcName(seqKeyDbgLast),
+                    seqKeyDbgChanged, seqKeyDbgTop, seqLastRaceRows,
                     r == SEQ_NOTE_DID ? "TAKES OVER" : "earlier key stands",
                     r == SEQ_NOTE_DID ? seqPattern : after.pattern, r == SEQ_NOTE_DID ? seqRow : after.row);
         if (r != SEQ_NOTE_DID) {
@@ -1600,12 +1736,11 @@ static void seqOnPerformerNote(uint8_t midiNote) {
     SeqPos base;
     seqPosSave(base);
     SeqDecision d;
+    seqLastRaceRows = 0;
     uint8_t r = seqPerformerNoteCore(midiNote, now, nullptr, &d);
-    debugPrintf("[KEY] %s at blk %u row %u%s, last key %s: change=%d (block mode %s) top=%d cue=%d -> %s, blk %u row %u\n",
-                seqPcName(pc), dbgPat, dbgRow, base.waiting ? " (WAITING)" : "", seqPcName(seqKeyDbgLast),
-                seqKeyDbgChanged,
-                seqSong()->patterns[d.pattern].keyChangeMode == (uint8_t)KeyChangeMode::TOP ? "TOP" : "SAME",
-                seqKeyDbgTop, d.cueRow == 0xFF ? -1 : (int)d.cueRow,
+    debugPrintf("[KEY] %lu %s at b%u r%u%s: change=%d top=%d cue=%d race=%u -> %s, b%u r%u\n",
+                (unsigned long)now, seqPcName(pc), dbgPat, dbgRow, base.waiting ? " WAITING" : "",
+                seqKeyDbgChanged, seqKeyDbgTop, d.cueRow == 0xFF ? -1 : (int)d.cueRow, seqLastRaceRows,
                 r == SEQ_NOTE_DID ? "did" : r == SEQ_NOTE_SAME ? "same" : "nothing",
                 seqPattern, seqRow);
     if (r == SEQ_NOTE_DID) {
@@ -1622,6 +1757,38 @@ static void seqOnPerformerNote(uint8_t midiNote) {
 // Note-ons softer than this are dropped from both performer-sync and
 // step-entry (the raw-note monitor and SFX-audition note-off still see them).
 static const uint8_t SEQ_MIN_PERFORMER_VEL = 20;
+
+// Keys outside the song's MIDI-in note range, on its MIDI-in channel, go out
+// on the song's forward channel (songFwdChannel) instead of being ignored or
+// step-entered — e.g. a synth with too small a keyboard of its own.  Every
+// velocity goes (it is being played, not cueing).  A note's off follows the
+// channel its on went to, whatever the setting or song is by then.
+static uint8_t seqFwdOut[128];   // channel 1-16 the held note went out on, 0 = not forwarded
+static uint8_t seqFwdSrc[128];   // the MIDI-in channel (0-15) it came in on
+
+static bool seqForwardNoteOff(uint8_t inCh, uint8_t note) {
+    uint8_t out = seqFwdOut[note & 0x7F];
+    if (!out || seqFwdSrc[note & 0x7F] != inCh) return false;
+    seqWriteStatus((uint8_t)(0x90 | (out - 1)));
+    midiTx(note); midiTx(0);
+    seqFwdOut[note & 0x7F] = 0;
+    return true;
+}
+
+static bool seqForwardNote(uint8_t inCh, uint8_t note, uint8_t vel) {
+    if (vel == 0) return seqForwardNoteOff(inCh, note);
+    if (!srvHasActive || !srvActiveBuf) return false;
+    const Song* s = seqSong();
+    uint8_t out = songFwdChannel(*s);
+    if (!out) return false;
+    if (s->midiInChannel != 0 && inCh != s->midiInChannel - 1) return false;
+    if (note >= s->midiInNoteMin && note <= s->midiInNoteMax) return false;
+    seqWriteStatus((uint8_t)(0x90 | (out - 1)));
+    midiTx(note); midiTx(vel);
+    seqFwdOut[note & 0x7F] = out;
+    seqFwdSrc[note & 0x7F] = inCh;
+    return true;
+}
 
 static void sequencerPollMidiInBody() {
     static uint8_t midiStatus = 0;
@@ -1653,11 +1820,18 @@ static void sequencerPollMidiInBody() {
                 if (velocity == 0) seqSfxAudNoteOff(midiByte1);   // running-status note-off
                 // ADD SAMPLE's review screen is up: the keys play the new take.
                 if (sampleRecKeysNote(midiByte1, velocity)) continue;
+                // Outside the song's note range → the forward channel (unless a
+                // sample has the keys).
+                if (!sequencerSampleKeysId() &&
+                    seqForwardNote(midiStatus & 0x0F, midiByte1, velocity)) continue;
                 // The client has a sample on the keys (its editor is open, or a
                 // square was held during a song): the key plays it, on any
                 // channel at any velocity.  Stopped, that is all the key does
                 // — it is not step input.  With a song running it is ALSO the
                 // performer's cue, as with the organ.
+                if (seqRunning && velocity > 0)
+                    debugPrintf("[IN] %lu n%u v%u ch%u\n", (unsigned long)millis(), midiByte1, velocity,
+                                (midiStatus & 0x0F) + 1);
                 uint8_t keysId = sequencerSampleKeysId();
                 if (keysId && velocity > 0)
                     seqSamplePlayImpl(keysId, midiByte1, true, seqKeyVolume(keysId, velocity));
@@ -1689,6 +1863,7 @@ static void sequencerPollMidiInBody() {
             } else {
                 midiCount = 0;       // velocity byte — message complete
                 if (seqRawNoteCallback) seqRawNoteCallback(false, midiByte1, 0);
+                if (seqForwardNoteOff(midiStatus & 0x0F, midiByte1)) continue;
                 if (sampleRecKeysNote(midiByte1, 0)) continue;   // ADD SAMPLE's take
                 seqSfxAudNoteOff(midiByte1);
             }
@@ -1767,14 +1942,81 @@ static void seqSendColumnSetup(uint8_t pattern, bool force) {
 }
 
 // ── Preview helpers ───────────────────────────────────────────────────────────
-// Walk the preview pattern's note list looking for the cell at
-// (seqPreviewRow, seqPreviewCol).  Plays at most one note (NOTE_OFF, pitched,
-// or no-op for empty / NOTE_ANY).
+static bool seqPreviewHas(const Song* s, uint8_t col) {
+    if (seqPreviewCol == PREVIEW_COL_DRUMS) return col > 0 && col < MAX_COLUMNS && isDrumColumn(*s, col);
+    return col == seqPreviewCol;
+}
+
+static void seqPreviewNotesOff() {
+    if (seqPreviewCol == PREVIEW_COL_DRUMS) {
+        for (int c = 1; c < MAX_COLUMNS; c++) seqNoteOff(c);
+    } else {
+        seqNoteOff(seqPreviewCol);
+    }
+}
+
+// One preview cell: NOTE_OFF, pitched, or nothing for empty / NOTE_ANY.
+// The drum editor has no mute buttons, so its loop plays muted columns too.
+static void seqPlayPreviewNote(const Song* s, const NoteNode& nn) {
+    const uint8_t col = nn.col;
+    const ColumnSettings& cs = s->columns[col];
+    if (cs.midiChannel == 0) return;
+    if (cs.mute && seqPreviewCol != PREVIEW_COL_DRUMS) return;
+    if (nn.note == NOTE_OFF) {
+        seqNoteOff(col);
+        return;
+    }
+    if (nn.note == NOTE_EMPTY || nn.note == NOTE_ANY) return;
+    seqNoteOff(col);
+    if (cs.midiChannel == SFX_CHANNEL) {
+        if (organActive()) return;   // organ owns the codec — SFX silent
+        if (sfxTrigger(col, cs, nn.note)) {
+            seqSetActive(col, 1, SEQ_CHAN_SFX);
+        }
+        return;
+    }
+    if (cs.midiChannel == ORGAN_CHANNEL) {
+        if (!organActive()) return;
+        if (nn.note < 1 || nn.note > NOTE_MAX) return;
+        int raw = (int)nn.note + TRACKER_TO_MIDI_OFFSET + (int)cs.transpose;
+        if (raw < 0)   raw = 0;
+        if (raw > 127) raw = 127;
+        uint8_t vel = (nn.velocity & 0x80) ? 100 : nn.velocity;
+        organNoteOn((uint8_t)raw, vel ? vel : 100, seqOrganNotePan(col, nn.effect, nn.param));
+        seqSetActive(col, (uint8_t)raw, SEQ_CHAN_ORGAN);
+        return;
+    }
+    if (cs.midiChannel == PIXELPOST_CHANNEL) {
+        extern bool pixelpostManualActive();
+        if (pixelpostManualActive()) return;   // perf-page override owns the lights
+        if (nn.note < 1 || nn.note > NOTE_MAX) return;
+        extern void pixelpostSetEffect(uint8_t idx);
+        extern void pixelpostSetSlider(uint8_t value);
+        extern void pixelpostSetTouchpad(uint8_t x, uint8_t y, bool touched);
+        uint8_t effectIdx = (uint8_t)(nn.note - 1);
+        pixelpostSetEffect(effectIdx);
+        uint8_t vel = (nn.velocity & 0x80) ? 100 : nn.velocity;
+        pixelpostSetSlider(seqPpSlider(vel));
+        pixelpostSetTouchpad(nn.effect, nn.param, /*touched=*/true);
+        return;
+    }
+    if (!seqIsMidiChan(cs.midiChannel)) return;
+    uint8_t midiCh = (uint8_t)(cs.midiChannel - 1);
+    int raw = (int)nn.note + TRACKER_TO_MIDI_OFFSET + (int)cs.transpose;
+    if (raw < 0)   raw = 0;
+    if (raw > 127) raw = 127;
+    uint8_t midiNote = (uint8_t)raw;
+    uint8_t noteVel  = (nn.velocity & 0x80) ? 100 : nn.velocity;
+    seqWriteStatus((uint8_t)(0x90 | midiCh));
+    midiTx(midiNote);
+    midiTx(noteVel);
+    seqSetActive(col, midiNote, midiCh);
+}
+
+// Play every previewed column's cell on seqPreviewRow.
 static void seqPlayPreviewRow() {
     const Song* s = seqSong();
     if (seqPreviewPat >= seqNumPat(s)) return;
-    const ColumnSettings& cs = s->columns[seqPreviewCol];
-    if (cs.midiChannel == 0 || cs.mute) return;
 
     uint16_t head = s->patterns[seqPreviewPat].noteHead;
     if (head == NOTE_NULL) return;
@@ -1783,56 +2025,9 @@ static void seqPlayPreviewRow() {
     do {
         if (!seqIdxOk(idx, steps)) break;
         const NoteNode& nn = s->notePool[idx];
-        if (nn.row == seqPreviewRow && nn.col == seqPreviewCol) {
-            if (nn.note == NOTE_OFF) {
-                seqNoteOff(seqPreviewCol);
-            } else if (nn.note != NOTE_EMPTY && nn.note != NOTE_ANY) {
-                seqNoteOff(seqPreviewCol);
-                if (cs.midiChannel == SFX_CHANNEL) {
-                    if (organActive()) return;   // organ owns the codec — SFX silent
-                    if (sfxTrigger(seqPreviewCol, cs, nn.note)) {
-                        seqSetActive(seqPreviewCol, 1, SEQ_CHAN_SFX);
-                    }
-                    return;
-                }
-                if (cs.midiChannel == ORGAN_CHANNEL) {
-                    if (!organActive()) return;
-                    if (nn.note < 1 || nn.note > NOTE_MAX) return;
-                    int raw = (int)nn.note + TRACKER_TO_MIDI_OFFSET + (int)cs.transpose;
-                    if (raw < 0)   raw = 0;
-                    if (raw > 127) raw = 127;
-                    uint8_t vel = (nn.velocity & 0x80) ? 100 : nn.velocity;
-                    organNoteOn((uint8_t)raw, vel ? vel : 100, seqOrganNotePan(seqPreviewCol, nn.effect, nn.param));
-                    seqSetActive(seqPreviewCol, (uint8_t)raw, SEQ_CHAN_ORGAN);
-                    return;
-                }
-                if (cs.midiChannel == PIXELPOST_CHANNEL) {
-                    extern bool pixelpostManualActive();
-                    if (pixelpostManualActive()) return;   // perf-page override owns the lights
-                    if (nn.note < 1 || nn.note > NOTE_MAX) return;
-                    extern void pixelpostSetEffect(uint8_t idx);
-                    extern void pixelpostSetSlider(uint8_t value);
-                    extern void pixelpostSetTouchpad(uint8_t x, uint8_t y, bool touched);
-                    uint8_t effectIdx = (uint8_t)(nn.note - 1);
-                    pixelpostSetEffect(effectIdx);
-                    uint8_t vel = (nn.velocity & 0x80) ? 100 : nn.velocity;
-                    pixelpostSetSlider(seqPpSlider(vel));
-                    pixelpostSetTouchpad(nn.effect, nn.param, /*touched=*/true);
-                    return;
-                }
-                if (!seqIsMidiChan(cs.midiChannel)) return;
-                uint8_t midiCh = (uint8_t)(cs.midiChannel - 1);
-                int raw = (int)nn.note + TRACKER_TO_MIDI_OFFSET + (int)cs.transpose;
-                if (raw < 0)   raw = 0;
-                if (raw > 127) raw = 127;
-                uint8_t midiNote = (uint8_t)raw;
-                uint8_t noteVel  = (nn.velocity & 0x80) ? 100 : nn.velocity;
-                seqWriteStatus((uint8_t)(0x90 | midiCh));
-                midiTx(midiNote);
-                midiTx(noteVel);
-                seqSetActive(seqPreviewCol, midiNote, midiCh);
-            }
-            return;
+        if (nn.row == seqPreviewRow && seqPreviewHas(s, nn.col)) {
+            seqPlayPreviewNote(s, nn);
+            if (seqPreviewCol != PREVIEW_COL_DRUMS) return;   // one column, one cell
         }
         idx = nn.next;
     } while (idx != head);
@@ -1930,32 +2125,48 @@ static void seqStopImpl(bool deferOrganRelease) {
     if (seqStateCallback) seqStateCallback(false);
 }
 
-static void seqStartPreviewImpl(uint8_t pat, uint8_t col) {
+static void seqStartPreviewImpl(uint8_t pat, uint8_t col, uint16_t rowMs, uint8_t flags) {
     if (!srvHasActive) return;
     const Song* s = seqSong();
     if (pat >= seqNumPat(s))  return;
-    if (col >= MAX_COLUMNS) return;               // col 0 is silent but still animates the playhead
+    // col 0 is silent but still animates the playhead
+    if (col >= MAX_COLUMNS && col != PREVIEW_COL_DRUMS) return;
+
+    if ((flags & PREVIEW_KEEP_ROW) && seqPreview && seqPreviewPat == pat && seqPreviewCol == col) {
+        seqPreviewRowMs = rowMs;                  // a tempo change: keep the loop going
+        return;
+    }
 
     if (seqRunning) sequencerStop();              // mutually exclusive
-    if (seqPreview) seqNoteOff(seqPreviewCol);    // restart on same/different col — avoid stuck notes
+    if (seqPreview) seqPreviewNotesOff();         // restart on same/different col — avoid stuck notes
 
     seqPreview       = true;
     seqPreviewPat    = pat;
     seqPreviewCol    = col;
     seqPreviewRow    = 0;
     seqPreviewNextMs = millis();
-    if (s->columns[col].midiChannel == ORGAN_CHANNEL) seqOrganGrab();
+    seqPreviewRowMs  = rowMs;
+    if (col == PREVIEW_COL_DRUMS) {
+        // Grab even before the block has an organ drum column: the first hit
+        // placed while the loop plays may start one.
+        if (songOrganIsDrums(*s)) {
+            seqOrganGrab();
+            if (organActive()) seqOrganApplySongPatch();
+        }
+    } else if (s->columns[col].midiChannel == ORGAN_CHANNEL) {
+        seqOrganGrab();
+    }
     memset(seqChanBank, 0xFF, sizeof(seqChanBank));
     memset(seqChanProg, 0xFF, sizeof(seqChanProg));
     memset(seqChanVol,  0xFF, sizeof(seqChanVol));
     seqSendColumnSetup(seqPreviewPat, /*force=*/true);
-    debugPrintf("[SEQ] preview start pat=%u col=%u\n", pat, col);
+    debugPrintf("[SEQ] preview start pat=%u col=%u rowMs=%u\n", pat, col, rowMs);
 }
 
 static void seqStopPreviewImpl() {
     if (!seqPreview) return;
     seqPreview = false;
-    seqNoteOff(seqPreviewCol);
+    seqPreviewNotesOff();
     seqOrganRelease();
     seqOutStatus = 0;
     debugPrintf("[SEQ] preview stop\n");
@@ -2230,6 +2441,7 @@ static void seqQueueBlockImpl(uint8_t pattern) {
             seqPattern = pattern;
             seqRow     = 0;
             seqWaiting = false;
+            seqHaveLastSnap = false;   // a jump, not the bar the performer is timing
             seqSendColumnSetup(seqPattern);
             seqReposition(0);
             seqNextRowMs = millis();
@@ -2296,6 +2508,7 @@ static void seqSeekImpl(uint8_t pattern, uint8_t row, bool scrub) {
     seqPattern = pattern;
     seqRow     = row;
     seqWaiting = false;
+    seqHaveLastSnap = false;   // a jump, not the bar the performer is timing
     seqReposition(row);
 
     // Restart the row-schedule timer at "now" — the previous block's pending
@@ -2309,7 +2522,9 @@ static void seqSeekImpl(uint8_t pattern, uint8_t row, bool scrub) {
     // running).  Lost in the CoreS3 rewrite, which left scrolling silent.
     if (scrub && (!seqRunning || seqPaused)) {
         seqScrubbing = true;
+        seqRowVia    = "scrub";
         seqPlayRow();
+        seqRowVia    = "tick";
         seqScrubbing  = false;
         seqScrubNotes = true;
         seqScrubOffMs = millis() + SCRUB_HOLD_MS;
@@ -2338,6 +2553,7 @@ static void seqGotoImpl(uint8_t pat, uint8_t row) {
     seqPattern = pat;
     seqRow     = row;
     seqWaiting = false;
+    seqHaveLastSnap = false;   // a jump, not the bar the performer is timing
     seqReposition(row);
 
     // When running, kick the tick to fire immediately — WAIT detection and
@@ -2431,17 +2647,23 @@ static void sequencerTickBody() {
         seqPlayPreviewRow();
 
         const Song* s = seqSong();
-        uint16_t bpm   = s->bpm   > 0 ? s->bpm   : 100;
-        uint8_t  speed = s->speed > 0 ? s->speed : 6;
-        uint32_t rowMs = (uint32_t)speed * 2500UL / bpm;
-        uint32_t after = millis();
+        uint32_t rowMs = seqPreviewRowMs;
+        if (rowMs == 0) {
+            uint16_t bpm   = s->bpm   > 0 ? s->bpm   : 100;
+            uint8_t  speed = s->speed > 0 ? s->speed : 6;
+            rowMs = (uint32_t)speed * 2500UL / bpm;
+        }
 
         if (seqPreviewRowCallback) seqPreviewRowCallback(seqPreviewRow);
 
         uint8_t plen = s->patterns[seqPreviewPat].length;
         if (plen == 0) plen = 1;
         seqPreviewRow = (seqPreviewRow + 1) % plen;
-        seqPreviewNextMs = after + rowMs;
+        // Row clock, not "now + rowMs": the MIDI bytes and the walk above
+        // would otherwise stretch every row.  After a stall, start afresh
+        // rather than rush the rows missed.
+        seqPreviewNextMs += rowMs;
+        if ((int32_t)(millis() - seqPreviewNextMs) > (int32_t)rowMs) seqPreviewNextMs = millis();
         return;
     }
 
@@ -2464,10 +2686,11 @@ static void sequencerTickBody() {
             } else {
                 debugPrintf("[TICK] t=%lu WAIT timeout pat=%u -> row=0\n", now, seqPattern);
             }
-            // Reset bank/program/volume on every WAIT timeout so the block
-            // restarts with all columns in their declared state — note-ons
-            // never send patch changes, and the next OFF may be many rows
-            // away (or absent entirely).
+            // Let go of every note and reset bank/program/volume on every WAIT
+            // timeout so the block restarts from silence with all columns in
+            // their declared state — note-ons never send patch changes, and
+            // the next OFF may be many rows away (or absent entirely).
+            for (int c = 0; c < MAX_COLUMNS; c++) seqNoteOff(c);
             seqSendColumnSetup(seqPattern);
             seqRow          = 0;
             seqWaiting      = false;
@@ -2593,6 +2816,16 @@ static portMUX_TYPE      seqReqMux     = portMUX_INITIALIZER_UNLOCKED;
 void sequencerBindMidiTask() {
     if (!seqCallMutex) seqCallMutex = xSemaphoreCreateMutex();
     seqMidiTask = xTaskGetCurrentTaskHandle();
+    sMidiWakeTask = seqMidiTask;
+}
+
+// The MIDI task's sleep between passes: a MIDI byte (midiRxIsr) or a posted
+// request (seqRun) wakes it at once, otherwise the next tick does — the
+// sequencer still gets its 1 ms pass.  Nothing else uses this task's
+// notification.
+void sequencerMidiWait() {
+    uart_ll_ena_intr_mask(midiHw, MIDI_RX_WAKE);
+    ulTaskNotifyTake(pdTRUE, 1);
 }
 
 static void seqRun(const SeqReq& r) {
@@ -2605,6 +2838,7 @@ static void seqRun(const SeqReq& r) {
     seqCallHolder = me;
     seqReq        = r;
     seqReqState   = 1;
+    xTaskNotifyGive(seqMidiTask);
     uint32_t t0 = millis();
     while (seqReqState != 0) {
         if (seqReqState == 1 && millis() - t0 >= SEQ_CALL_PICKUP_MS) {
@@ -2659,9 +2893,12 @@ void sequencerQueueBlock(uint8_t pattern) {
     r.fn = [](const SeqReq& q) { seqQueueBlockImpl(q.a); };
     seqRun(r);
 }
-void sequencerStartPreview(uint8_t pat, uint8_t col) {
+void sequencerStartPreview(uint8_t pat, uint8_t col, uint16_t rowMs, uint8_t flags) {
     SeqReq r{}; r.a = pat; r.b = col;
-    r.fn = [](const SeqReq& q) { seqStartPreviewImpl(q.a, q.b); };
+    r.c = (uint8_t)(rowMs & 0xFF); r.d = (uint8_t)(rowMs >> 8); r.n = flags;
+    r.fn = [](const SeqReq& q) {
+        seqStartPreviewImpl(q.a, q.b, (uint16_t)(q.c | (q.d << 8)), q.n);
+    };
     seqRun(r);
 }
 void sequencerSeek(uint8_t pattern, uint8_t row, bool scrub) {

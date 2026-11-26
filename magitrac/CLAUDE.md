@@ -161,14 +161,39 @@ tracker and Block Settings go through `PageManager`).
   key-change mode, block-end navigation.  Opened by tapping the block label.
 - **DrumEditorPage** — step grid over a block's drum columns (channel 10,
   plus ORGAN columns while the organ is the 808 or CR78 — new drum columns
-  then go to the organ; `isDrumColumn` / `songDrumChannel` in `DrumKits.h`),
-  reached from Block Settings.  **DrumTrackImportPage** imports a block from the
-  server's `/drumtracks/*.txt` (from here or from ColumnEditor).
+  then go to the organ; `isDrumColumn` / `songDrumChannel` in the lib's
+  `OrganSynth.h`), reached from Block Settings; BLOCK -/+ in its header
+  moves to another block without going back (a playing loop restarts on
+  it).  Its PLAY is the server's
+  loop (`MSG_PREVIEW_START` with `PREVIEW_COL_DRUMS` and the page's row time;
+  BPM changes resend it with `PREVIEW_KEEP_ROW`): the page only draws the
+  `MSG_PREVIEW_ROW` playhead, so no timing crosses the WiFi.  Don't move the
+  stepping back onto the client.  While the organ is the 808 / CR78 its
+  `808 SOUND` / `CR78 SOUND` button opens OrganPage (BACK label,
+  `drumReturn`) without stopping the loop — the server's loop owns the
+  organ, so the page's EXIT doesn't switch it off — and `reenter()` redraws
+  the grid on the way back.  **DrumTrackImportPage** imports a block from the
+  server's `/drumtracks/*.txt` into ColumnEditor's columns (the drum
+  editor's IMPORT was removed 2026-11-26).
 - **SongConfigPage** — song-level config: initial / min / max BPM, MIDI-in
   channel and note range, performer slot enables (`performerMask`), which
   MIDI channels follow performer transpose, MIDI-clock out.
 - **SongPage** — the server's song list: load, NEW, SAVE, SAVE AS, swipe a
-  row left to delete.
+  row left to delete.  Files work like a PC application's: the song has an
+  opened file (`songOpenedFile()` in `SongDoc`, the file loaded or last
+  saved as) and an unsaved flag (`songIsDirty()`, set by every edit, cleared
+  only by a real save or a load — autosave drafts don't clear it; the
+  server keeps its own and sends it with every song push).  NEW wipes it to
+  `SONG_UNTITLED_NAME` with no file and writes nothing (the server also
+  boots into that song); SAVE writes the opened file, or asks for a name
+  when there is none; SAVE AS renames the song, saves it under the name
+  (the server refuses a name another song has until "REPLACE x?" says yes)
+  and makes that the opened file.  The prompts are a **SaveGuard**, shared
+  with SetlistPage: "SAVE CHANGES TO x?" (YES / NO / CANCEL) before NEW or
+  a load replaces unsaved edits, and a save only counts once the server's
+  `MSG_SAVE_RESULT` says it was written — a load never follows a failed
+  save.  Names: up to `SONG_FILE_NAME_MAX` (19) characters, letters /
+  digits / space / `-` / `_` (`KeyboardPopup::open(..., fileName=true)`).
 - **PerformancePage** — 8 pads for live block switching (immediate or
   queued), a light-control strip, the way into **SetlistPage** (master
   song catalog + 4 setlists, stored on the server), and two icon buttons
@@ -202,7 +227,8 @@ tracker and Block Settings go through `PageManager`).
   leads to most of these).
 
 `UIHelpers.h` provides `uiButton()`.  `HoldRepeat` powers ±value
-buttons.  `ConfirmDialog`, `KeyboardPopup`, `NumpadPopup` and
+buttons.  `ConfirmDialog` (YES / NO, or YES / NO / CANCEL with
+`open(msg, true)`), `KeyboardPopup`, `NumpadPopup` and
 `ScrollViewport` (inertia drag-scroll lists) are the other shared pieces;
 `InlineKeyboard` is a keyboard drawn under a page's own text box (AiPage
 uses it, with a cursor you place by tapping the box).

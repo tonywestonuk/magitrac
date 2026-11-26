@@ -131,8 +131,8 @@ void SongConfigPage::drawMidiInRow(int field) {
     char val[8];
     midiInValue(field, val);
 
-    if (field == 0) {
-        // CHANNEL — keep the +/- stepper.
+    if (field == 0 || field == SC_MI_FWD) {
+        // CHANNEL / OTHER NOTES TO — +/- stepper.
         _d.drawRect(SC_ROW_VAL_X, btnY, SC_ROW_VAL_W, SC_ROW_BTN_H, COL_BLACK);
         int vw = (int)strlen(val) * 18;
         _d.setCursor(SC_ROW_VAL_X + (SC_ROW_VAL_W - vw) / 2,
@@ -228,7 +228,7 @@ void SongConfigPage::adjustBpm(int field, int delta) {
 
 // ── Value helpers — MIDI IN ───────────────────────────────────────────────────
 
-static const char* SC_MI_LABELS[3] = { "CHANNEL", "NOTE LOW", "NOTE HIGH" };
+static const char* SC_MI_LABELS[SC_NUM_MI] = { "CHANNEL", "NOTE LOW", "NOTE HIGH", "OTHER NOTES TO" };
 
 void SongConfigPage::midiInLabel(int field, char* out) const {
     strncpy(out, SC_MI_LABELS[field], 15);
@@ -243,6 +243,12 @@ void SongConfigPage::midiInValue(int field, char* out) const {
             break;
         case 1: midiNoteStr(_song.midiInNoteMin, out); break;
         case 2: midiNoteStr(_song.midiInNoteMax, out); break;
+        case SC_MI_FWD: {
+            uint8_t ch = songFwdChannel(_song);
+            if (ch == 0) strcpy(out, "OFF");
+            else snprintf(out, 8, "%d", (int)ch);
+            break;
+        }
         default: out[0] = '\0'; break;
     }
 }
@@ -258,10 +264,16 @@ void SongConfigPage::adjustMidiIn(int field, int delta) {
         case 2:
             _song.midiInNoteMax = (uint8_t)constrain((int)_song.midiInNoteMax + delta, (int)_song.midiInNoteMin, 127);
             break;
+        case SC_MI_FWD:
+            songSetFwdChannel(_song, (uint8_t)constrain((int)songFwdChannel(_song) + delta, 0, 16));
+            break;
     }
 }
 
 // ── Poll ──────────────────────────────────────────────────────────────────────
+
+// The MIDI IN rows with -/+ buttons (NOTE LOW/HIGH open a picker instead).
+static bool isMiStepper(int field) { return field == 0 || field == SC_MI_FWD; }
 
 void SongConfigPage::fireHeld() {
     int f = _hold.active() ? _hold.field()  : _hold.savedField();
@@ -314,8 +326,8 @@ bool SongConfigPage::poll() {
         int fi;
         if      ((fi = hitRowMinus(SC_BPM_Y, SC_BPM_ROW_H, SC_NUM_BPM, sx, sy)) >= 0) _hold.start(fi, -1, 1);
         else if ((fi = hitRowPlus (SC_BPM_Y, SC_BPM_ROW_H, SC_NUM_BPM, sx, sy)) >= 0) _hold.start(fi, +1, 1);
-        else if ((fi = hitRowMinus(SC_MI_Y,  SC_MI_ROW_H,  1,          sx, sy)) >= 0) _hold.start(fi, -1, 2);
-        else if ((fi = hitRowPlus (SC_MI_Y,  SC_MI_ROW_H,  1,          sx, sy)) >= 0) _hold.start(fi, +1, 2);
+        else if ((fi = hitRowMinus(SC_MI_Y,  SC_MI_ROW_H,  SC_NUM_MI,  sx, sy)) >= 0 && isMiStepper(fi)) _hold.start(fi, -1, 2);
+        else if ((fi = hitRowPlus (SC_MI_Y,  SC_MI_ROW_H,  SC_NUM_MI,  sx, sy)) >= 0 && isMiStepper(fi)) _hold.start(fi, +1, 2);
         return false;
     }
 

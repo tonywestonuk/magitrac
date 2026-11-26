@@ -41,7 +41,8 @@
 #include "WiFiSettingsPage.h"
 #include "Battery.h"
 #include "BatteryGauge.h"
-#include "Autosave.h"
+#include "SongDoc.h"
+#include "SaveGuard.h"
 #include <SD.h>
 #include <I2C_BM8563.h>
 
@@ -262,6 +263,7 @@ static int8_t   gPasteRow = 0, gPasteCol = 0;  // long-pressed paste target
 static bool     drumTrackImportOpen = false;
 static bool     noteEditorPageOpen  = false;
 static bool     drumEditorOpen      = false;
+static bool     drumReturn          = false;   // organ page opened from the drum editor
 static bool     settingsPageOpen     = false;
 static bool     wifiSettingsPageOpen = false;
 static bool     backupRestorePageOpen = false;
@@ -315,36 +317,18 @@ static void showStatusNote(const char* msg) {
 // its SAVE FAILED banner).  If the page then closes on a song load within
 // moments — "save changes? YES" followed by the load it was guarding — the
 // banner was barely on screen, so the tracker header repeats the note.
-static bool     gSongPageSaveFail   = false;
-static uint32_t gSongPageSaveFailMs = 0;
-static const uint32_t SAVE_FAIL_CARRY_MS = 3000;
 
 // ── Autosave state ───────────────────────────────────────────────────────
-// markSongDirty() is called from ServerPairing::sendSongPatch / sendNoteSet,
-// which sit on every song-mutation path.  30 s after the last edit, if we're
-// idle on the tracker page, linked, and the song has a server filename
-// (songPage.srvLoadedName()), loop() shows a "Saving..." indicator and asks
-// the server to write its copy to /autosave (sendSaveActive, isAutosave).
-static bool     gSongDirty = false;
-static uint32_t gLastEditMs = 0;
+// Every edit restarts the countdown (SongDoc).  30 s after the last one, if
+// we're idle on the tracker page and linked, loop() shows a "Saving..."
+// indicator and asks the server to write a draft to /autosave under the
+// opened file's name, or "Untitled" when it has none.  A draft is not the
+// song's file: the song stays unsaved.
 static const uint32_t AUTOSAVE_DELAY_MS = 30000;
 // After autosave we delay the tracker repaint by ~500 ms so the "Saving..."
 // indicator stays visible (paint() already flushed it).  0 = no pending paint.
 static uint32_t gAutosaveRepaintAtMs    = 0;
 static const uint32_t AUTOSAVE_BANNER_MS = 500;
-
-void markSongDirty() {
-    gSongDirty  = true;
-    gLastEditMs = millis();
-}
-
-void markSongClean() {
-    gSongDirty = false;
-}
-
-bool songIsDirty() {
-    return gSongDirty;
-}
 
 // ── Grid pause state ─────────────────────────────────────────────────────
 // When the user touches the grid while the server is playing we PAUSE (not STOP)
@@ -478,6 +462,7 @@ void setup() {
                             IPAddress(MAGI_SERVER_IP_0, MAGI_SERVER_IP_1,
                                       MAGI_SERVER_IP_2, MAGI_SERVER_IP_3),
                             IPAddress(255, 255, 255, 0));
+                WiFi.setScanMethod(WIFI_FAST_SCAN);   // the one AP: join fast
                 WiFi.begin(creds_ssid, creds_psk);
                 memLog("WiFi.begin()");
                 gMagiLink.beginConnect(MAGI_PORT,
@@ -487,6 +472,10 @@ void setup() {
             } else {
                 // EXTERNAL_AP — DHCP everywhere; server IP comes via
                 // MSG_SERVER_ANNOUNCE discovery beacon.
+                // Join the strongest access point of the network, not the
+                // first one a fast scan finds from channel 1 up: on a mesh
+                // that can be a far repeater the server can't be reached on.
+                WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
                 WiFi.begin(creds_ssid, creds_psk);
                 Serial.println("[SETUP] EXTERNAL_AP — waiting for server discovery beacon");
             }
@@ -765,12 +754,8 @@ void loop() {
 
     // ── Autosave tick ────────────────────────────────────────────────────────
     // Fires only when sitting idle on the tracker page (no overlay open) with
-    // a known server filename, paired, and 30 s have passed since the last
-    // edit.  Edits mark dirty via markSongDirty() called from
-    // ServerPairing::sendSongPatch / sendNoteSet — they sit on every
-    // song-mutation path.  The save streams the song to the server, which
-    // writes its own SD copy (the source of truth).
-    if (gSongDirty && (now - gLastEditMs >= AUTOSAVE_DELAY_MS) &&
+    // the link up, and 30 s have passed since the last edit no draft covers.
+    if (songAutosaveDue(now, AUTOSAVE_DELAY_MS) &&
         gServerPairing.isPaired() && gMagiLink.isConnected() &&
         !bootMenu.isOpen() && !gPairingUiOpen &&
         !songPageOpen && !instrumentsPageOpen && !songConfigPageOpen &&
@@ -781,8 +766,10 @@ void loop() {
         !organPageOpen && !samplesPageOpen && !sampleRecordOpen && !aiPageOpen && !pasteConfirmOpen &&
         !noteEditor.isOpen() &&
         pageManager.currentPage() == Page::TRACKER) {
-        const char* srvName = songPage.srvLoadedName();
-        if (srvName && srvName[0]) {
+        // A song with no file yet (NEW) drafts as /autosave/Untitled.mgt.
+        const char* srvName = songOpenedFile();
+        if (!srvName[0]) srvName = SONG_UNTITLED_NAME;
+        {
             // Small "Saving..." indicator overlaid on the bottom-left corner.
             const int bx = 8, by = 506, bw = 130, bh = 28;
             display.fillRect(bx, by, bw, bh, COL_WHITE);
@@ -799,13 +786,13 @@ void loop() {
             // routes the server write to /autosave/<name>.mgt — the canonical
             // /songs/<name>.mgt is only touched by explicit Save.
             bool ok = gServerPairing.sendSaveActive(srvName, /*isAutosave=*/true);
-            if (ok) gSongDirty = false;
+            if (ok) songAutosaveSent();
             // If !ok (link dropped between the isConnected() gate and here)
-            // push the retry out a full AUTOSAVE_DELAY_MS instead of leaving
-            // it dirty — otherwise we'd re-attempt and re-paint the
-            // synchronous "Saving..." banner on every loop iteration until
-            // the link returns (an e-paper repaint storm).
-            else    gLastEditMs = now;
+            // push the retry out a full AUTOSAVE_DELAY_MS — otherwise we'd
+            // re-attempt and re-paint the synchronous "Saving..." banner on
+            // every loop iteration until the link returns (an e-paper
+            // repaint storm).
+            else    songAutosaveRetryLater();
 
             // Stage the tracker UI back into the framebuffer, but don't
             // flush yet — the display still shows the "Saving..." indicator
@@ -815,35 +802,23 @@ void loop() {
             ui.drawAll();
             gAutosaveRepaintAtMs = millis() + AUTOSAVE_BANNER_MS;
         }
-        // No server filename: leave dirty; user can Save As to give it one.
     }
 
     // ── Save result from the server ──────────────────────────────────────────
     // sendSaveActive() returning true only means the request was sent; this is
-    // the server's answer (SD write + verify).  Handled up here, ahead of every
-    // page's early return, so it is never left pending.  A failed save puts
-    // the dirty flag back — the sender cleared it on "sent" — so autosave
-    // retries; a failed EXPLICIT save is also shown: on SongPage's header bar
-    // if that page is open, otherwise as a note in the tracker header.
-    if (gServerPairing.saveResultPending()) {
+    // the server's answer (SD write + verify).  Explicit saves are a
+    // SaveGuard's, which reads its own answer while it waits.  Here: autosave
+    // answers (a failed draft is retried after the usual delay), and any
+    // answer that arrives after its guard gave up.  Handled ahead of every
+    // page's early return, so it is never left pending.
+    if (gServerPairing.saveResultPending() && !SaveGuard::waiting()) {
         bool ok       = gServerPairing.saveResultOk();
         bool autosave = gServerPairing.saveResultIsAutosave();
         if (!ok) {
             Serial.printf("[SAVE] server reports %s FAILED for '%s'\n",
                           autosave ? "autosave" : "save",
                           gServerPairing.saveResultName());
-            markSongDirty();
-            if (!autosave) {
-                if (songPageOpen) {
-                    songPage.showSaveFailed();
-                    gSongPageSaveFail   = true;
-                    gSongPageSaveFailMs = millis();
-                } else {
-                    showStatusNote("SAVE FAILED");
-                }
-            }
-        } else if (!autosave) {
-            gSongPageSaveFail = false;     // a later explicit save went through
+            if (autosave) songAutosaveRetryLater();
         }
         gServerPairing.clearSaveResult();
     }
@@ -981,8 +956,9 @@ void loop() {
             ui.setSelected(0, 0);
             ui.setNoSong(false);
             // The loaded song is the FILE the server pushed (what SAVE and
-            // autosave must write back to) — not the name field inside it.
-            songPage.adoptPushedSongName();
+            // autosave must write back to) — not the name field inside it —
+            // and the server says whether it has unsaved changes.
+            songAdoptPushed();
             Serial.println("[SONG] applied server-pushed song");
         }
         gServerPairing.resetBrowse();
@@ -1026,7 +1002,8 @@ void loop() {
                     (bare[bl - 3] == 'm' || bare[bl - 3] == 'M')) {
                     bare[bl - 4] = '\0';
                 }
-                songPage.setServerLoadedName(bare);
+                songSetOpenedFile(bare);
+                markSongClean();             // just loaded from its file
                 // Make the tracker status bar (which shows song.name) reflect
                 // the setlist filename.  App convention keeps name == filename
                 // on save, so this is a no-op for well-formed songs and a fix
@@ -1054,6 +1031,8 @@ void loop() {
             gServerPairing.sendSetOff();
             engine.stop();
             initSong(&song);
+            songSetOpenedFile("");
+            markSongClean();
             song.numPatterns = 0;            // no blocks → all perform pads grey
             ui.setSelected(0, 0);
             ui.setNoSong(true);
@@ -1081,7 +1060,11 @@ void loop() {
     if (organPageOpen) {
         if (organPage.poll() == OrganPage::Result::HOME) {
             organPageOpen = false;   // page already sent ORGAN_OP_EXIT to the server
-            if (perfReturn) {
+            if (drumReturn) {
+                drumReturn     = false;
+                drumEditorOpen = true;
+                drumEditor.reenter();
+            } else if (perfReturn) {
                 returnToPerformance();
             } else {
                 display.clear();
@@ -1220,7 +1203,8 @@ void loop() {
             const uint8_t* end   = (const uint8_t*)&song.transposeChMask + sizeof(song.transposeChMask);
             gServerPairing.sendSongPatch(song, start, (uint8_t)(end - start));
             // Song::flags lives in the tail (past organ), outside that range —
-            // a separate 1-byte patch keeps the server's MIDI-clock flag in sync.
+            // a separate 1-byte patch keeps the server's MIDI-clock flag and
+            // forward channel in sync.
             gServerPairing.sendSongPatch(song, &song.flags, 1);
             songConfigPage.clearPatch();
         }
@@ -1435,30 +1419,7 @@ void loop() {
     // ── Drum-track import page ─────────────────────────────────────────────
     if (drumTrackImportOpen) {
         if (drumTrackImportPage.poll()) {
-            const bool drumEditorMode =
-                drumTrackImportPage.mode() == DrumTrackImportPage::Mode::DRUM_EDITOR;
-
-            if (drumEditorMode) {
-                // Drum-editor mode: hand the picked block to the drum editor.
-                // importBlock() sends per-note and per-column patches itself.
-                if (drumTrackImportPage.importDidComplete()) {
-                    drumEditor.importBlock(drumTrackImportPage.pickedFile(),
-                                           drumTrackImportPage.pickedBlock(),
-                                           drumTrackImportPage.pickedKit());
-                    markSongDirty();
-                }
-                drumTrackImportPage.clearResync();
-                drumEditor.clearResync();
-                drumTrackImportOpen = false;
-                drumEditor.resumeTouch();
-                drumEditor.draw();
-                display.clear();
-                display.paint();
-                return;
-            }
-
-            // Column-editor mode (original behaviour).  Resync on the mask,
-            // not on importDidComplete(): an import that failed part-way has
+            // Resync on the mask, not on importDidComplete(): an import that failed part-way has
             // still written / cleared the columns it got to, and the mask
             // carries a bit for each of them.
             uint32_t mask = drumTrackImportPage.resyncMask();
@@ -1550,12 +1511,15 @@ void loop() {
     // ── Drum editor page ──────────────────────────────────────────────────────
     if (drumEditorOpen) {
         if (drumEditor.poll()) {
-            // IMPORT button tapped — hand off to the drum-track import overlay
-            // in drum-editor mode.  Drum editor stays open underneath.
-            if (drumEditor.importRequested()) {
-                drumEditor.clearImportRequest();
-                drumTrackImportOpen = true;
-                drumTrackImportPage.openForDrumEditor(drumEditor.patIdx());
+            // The drum machine's SOUND button: the organ page, with the
+            // server's loop still playing so the settings can be heard as
+            // they change.  Its BACK comes back here (drumReturn).
+            if (drumEditor.organRequested()) {
+                drumEditor.clearOrganRequest();
+                drumEditorOpen = false;
+                drumReturn     = true;
+                organPageOpen  = true;
+                organPage.open(/*backLabel=*/true);
                 return;
             }
             // BACK tapped — return to Block Settings on the same pattern
@@ -1638,17 +1602,11 @@ void loop() {
         SongPageResult res = songPage.poll();
         if (res == SongPageResult::HOME) {
             songPageOpen = false;
-            gSongPageSaveFail = false;   // the banner was on screen until now
             display.clear();
             ui.drawAll();
             display.paintLater();
         } else if (res == SongPageResult::SONG_LOADED) {
             songPageOpen = false;
-            if (gSongPageSaveFail &&
-                millis() - gSongPageSaveFailMs < SAVE_FAIL_CARRY_MS) {
-                showStatusNote("SAVE FAILED");
-            }
-            gSongPageSaveFail = false;
             engine.stop();
             ui.setSelected(0, 0);
             ui.setNoSong(false);
@@ -1823,7 +1781,6 @@ void loop() {
 
         case TouchAction::SONG_NAME_TAP:
             songPageOpen = true;
-            gSongPageSaveFail = false;
             songPage.open();
             display.clear();
             display.fillScreen(COL_WHITE);

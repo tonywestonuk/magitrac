@@ -2,13 +2,14 @@
 #include "UIHelpers.h"
 #include "NoteGrid.h"
 #include "ServerPairing.h"
-#include "DrumTrackParser.h"
+#include "MagiLink.h"
 #include "DrumKits.h"
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
 
 extern ServerPairing gServerPairing;
+extern MagiLink      gMagiLink;
 
 static const int TRACKER_TO_MIDI_OFFSET = 11;
 // DRUM_MIDI_CHANNEL comes from DrumKits.h (#define, 10 = GM percussion).
@@ -116,8 +117,6 @@ DrumEditorPage::DrumEditorPage(EPD_PainterAdafruit& display, GT911_Lite& touch,
     , _song(song)
     , _patIdx(0)
     , _wasDown(false)
-    , _importRequested(false)
-    , _resyncMask(0)
     , _laneCount(0)
     , _page(0)
     , _pageCount(1)
@@ -127,8 +126,8 @@ DrumEditorPage::DrumEditorPage(EPD_PainterAdafruit& display, GT911_Lite& touch,
     , _cellW(DEP_GRID_W / 16)
     , _audPlaying(false)
     , _audStep(0)
-    , _audNextMs(0)
     , _audStepMs(125)
+    , _audLinkGen(0)
     , _tempo(120)
     , _pickerActive(false)
     , _pickerScroll(0)
@@ -156,8 +155,6 @@ DrumEditorPage::DrumEditorPage(EPD_PainterAdafruit& display, GT911_Lite& touch,
 void DrumEditorPage::open(uint8_t patIdx) {
     _patIdx          = (patIdx < _song.numPatterns) ? patIdx : 0;
     _wasDown         = _touch.isTouched;
-    _importRequested = false;
-    _resyncMask      = 0;
     _pickerActive    = false;
     _audPlaying      = false;
     _audStep         = 0;
@@ -166,6 +163,16 @@ void DrumEditorPage::open(uint8_t patIdx) {
     rebuildLanes();
     recomputeGeometry();
     setPage(0);
+}
+
+void DrumEditorPage::reenter() {
+    _wasDown = _touch.isTouched;
+    rebuildLanes();
+    recomputeGeometry();
+    setPage(_page);
+    _d.clear();
+    draw();
+    _d.paint();
 }
 
 void DrumEditorPage::draw() {
@@ -287,12 +294,17 @@ void DrumEditorPage::drawHeader() {
                  COL_BLACK, COL_WHITE, 3);
     }
 
+    uiButton(_d, DEP_BLK_MINUS_X, 4, DEP_BLK_BTN_W, DEP_HDR_H - 8, "-",
+             COL_BLACK, COL_WHITE, 3);
+    char bl[16];
+    snprintf(bl, sizeof(bl), "BLOCK %02d/%02d", _patIdx + 1, _song.numPatterns);
     _d.setTextSize(3);
     _d.setTextColor(COL_WHITE);
-    const char* title = "DRUM EDITOR";
-    int tw = (int)strlen(title) * 18;
-    _d.setCursor((DEP_W - tw) / 2, (DEP_HDR_H - 24) / 2);
-    _d.print(title);
+    int tw = (int)strlen(bl) * 18;
+    _d.setCursor(DEP_BLK_LBL_X + (DEP_BLK_LBL_W - tw) / 2, (DEP_HDR_H - 24) / 2);
+    _d.print(bl);
+    uiButton(_d, DEP_BLK_PLUS_X, 4, DEP_BLK_BTN_W, DEP_HDR_H - 8, "+",
+             COL_BLACK, COL_WHITE, 3);
 
     uiButton(_d, DEP_ADD_X, 0, DEP_ADD_W, DEP_HDR_H, "+ DRUM",
              COL_BLACK, COL_WHITE, 3);
@@ -321,8 +333,12 @@ void DrumEditorPage::drawTransport() {
              COL_WHITE, COL_BLACK, 3);
     drawBpmValue();
 
-    uiButton(_d, DEP_IMPORT_X, btnY, DEP_IMPORT_W, DEP_BPM_BTN_H, "IMPORT",
-             COL_WHITE, COL_BLACK, 3);
+    if (songOrganIsDrums(_song)) {
+        const char* lbl = organProcFromVoice(_song.organ.voice) == ORGAN_PROC_CR78
+                              ? "CR78 SOUND" : "808 SOUND";
+        uiButton(_d, DEP_SOUND_X, btnY, DEP_SOUND_W, DEP_BPM_BTN_H, lbl,
+                 COL_WHITE, COL_BLACK, 3);
+    }
 }
 
 void DrumEditorPage::drawBpmValue() {
@@ -497,9 +513,18 @@ bool DrumEditorPage::hitBpmPlus(int sx, int sy) const {
             && sy >= btnY && sy < btnY + DEP_BPM_BTN_H);
 }
 
-bool DrumEditorPage::hitImport(int sx, int sy) const {
+bool DrumEditorPage::hitBlockMinus(int sx, int sy) const {
+    return sx >= DEP_BLK_MINUS_X && sx < DEP_BLK_MINUS_X + DEP_BLK_BTN_W && sy < DEP_HDR_H;
+}
+
+bool DrumEditorPage::hitBlockPlus(int sx, int sy) const {
+    return sx >= DEP_BLK_PLUS_X && sx < DEP_BLK_PLUS_X + DEP_BLK_BTN_W && sy < DEP_HDR_H;
+}
+
+bool DrumEditorPage::hitSound(int sx, int sy) const {
+    if (!songOrganIsDrums(_song)) return false;
     int btnY = DEP_TRANS_Y + (DEP_TRANS_H - DEP_BPM_BTN_H) / 2;
-    return (sx >= DEP_IMPORT_X && sx < DEP_IMPORT_X + DEP_IMPORT_W
+    return (sx >= DEP_SOUND_X && sx < DEP_SOUND_X + DEP_SOUND_W
             && sy >= btnY && sy < btnY + DEP_BPM_BTN_H);
 }
 
@@ -901,21 +926,47 @@ void DrumEditorPage::recomputeStepMs() {
     _audStepMs = (uint16_t)(15000 / _tempo);
 }
 
+void DrumEditorPage::retimeLoop() {
+    recomputeStepMs();
+    if (_audPlaying)
+        gServerPairing.sendPreviewStart(_patIdx, PREVIEW_COL_DRUMS, _audStepMs, PREVIEW_KEEP_ROW);
+    drawBpmValue();
+    _d.paintLater();
+}
+
+void DrumEditorPage::changeBlock(int delta) {
+    int p = (int)_patIdx + delta;
+    if (p < 0 || p >= _song.numPatterns) return;
+    _patIdx  = (uint8_t)p;
+    _page    = 0;
+    _audStep = 0;
+    rebuildLanes();
+    recomputeGeometry();
+    setPage(0);
+    if (_audPlaying) {
+        // The loop moves with the page, from the new block's top.
+        uint8_t stale;
+        gServerPairing.pollPreviewRow(&stale);
+        if (pat().length == 0 ||
+            !gServerPairing.sendPreviewStart(_patIdx, PREVIEW_COL_DRUMS, _audStepMs)) {
+            _audPlaying = false;
+            gServerPairing.sendPreviewStop();
+        } else {
+            _audLinkGen = gMagiLink.generation();
+        }
+    }
+    draw();
+    _d.paint();
+}
+
 void DrumEditorPage::auditionStart() {
     if (pat().length == 0) return;
     recomputeStepMs();
-    // Send program change once so the synth uses this column's drum kit.
-    for (int c = 1; c < MAX_COLUMNS; c++) {
-        if (_song.columns[c].midiChannel == DRUM_MIDI_CHANNEL) {
-            if (gServerPairing.isPaired()) {
-                gServerPairing.sendAuditionProgram(DRUM_MIDI_CHANNEL,
-                                                    _song.columns[c].program);
-            }
-            break;
-        }
-    }
+    uint8_t stale;
+    gServerPairing.pollPreviewRow(&stale);   // a row left over from another editor
+    if (!gServerPairing.sendPreviewStart(_patIdx, PREVIEW_COL_DRUMS, _audStepMs)) return;
+    _audLinkGen = gMagiLink.generation();
     _audStep    = 0;
-    _audNextMs  = millis();
     _audPlaying = true;
     // Jump back to page 0 so the user sees the playhead from row 0.
     if (_page != 0) setPage(0);
@@ -923,9 +974,10 @@ void DrumEditorPage::auditionStart() {
     _d.paint();
 }
 
-void DrumEditorPage::auditionStop() {
+void DrumEditorPage::auditionStop(bool tellServer) {
     if (!_audPlaying) return;
     _audPlaying = false;
+    if (tellServer) gServerPairing.sendPreviewStop();
     // Repaint to clear the marker.
     drawPlayButton();
     drawGrid();
@@ -933,31 +985,19 @@ void DrumEditorPage::auditionStop() {
 }
 
 void DrumEditorPage::auditionTick() {
+    uint8_t row;
+    bool got = gServerPairing.pollPreviewRow(&row);
     if (!_audPlaying) return;
-    uint32_t now = millis();
-    if ((int32_t)(now - _audNextMs) < 0) return;
-
-    // Fire all drums at the current row.
-    NoteGrid g(_song.notePool, &pat().noteHead);
-    for (int c = 1; c < MAX_COLUMNS; c++) {
-        if (!isDrumColumn(_song, c)) continue;
-        Note n = g.get(_audStep, (uint8_t)c);
-        if (n.note == 0 || n.note == NOTE_OFF) continue;
-        uint8_t midi = (uint8_t)(n.note + TRACKER_TO_MIDI_OFFSET);
-        uint8_t vel  = (n.velocity & 0x80) ? 100 : n.velocity;
-        if (gServerPairing.isPaired()) {
-            gServerPairing.sendAuditionRawNote(_song.columns[c].midiChannel, midi, vel);
-        }
+    // The server ends the loop when the link drops (nobody left to stop it).
+    if (!gMagiLink.isConnected() || gMagiLink.generation() != _audLinkGen) {
+        auditionStop(/*tellServer=*/false);
+        return;
     }
+    if (!got || row >= pat().length || row == _audStep) return;
 
-    int prevStep = _audStep;
-    _audStep = (uint8_t)((_audStep + 1) % pat().length);
-    _audNextMs += _audStepMs;
-    if ((int32_t)(now - _audNextMs) > (int32_t)_audStepMs) _audNextMs = now;
-
-    // Marker / page handling.
-    int prevPageStep = prevStep - _pageStartRow;
-    int newPage      = _audStep / _pageCols;
+    int prevPageStep = (int)_audStep - _pageStartRow;
+    _audStep = row;
+    int newPage  = _audStep / _pageCols;
     if (newPage != _page) {
         setPage(newPage);
         draw();
@@ -1011,24 +1051,21 @@ bool DrumEditorPage::poll() {
             int t = (int)_tempo - DEP_BPM_STEP;
             if (t < DEP_BPM_MIN) t = DEP_BPM_MIN;
             _tempo = (uint16_t)t;
-            recomputeStepMs();
-            drawBpmValue();
-            _d.paintLater();
+            retimeLoop();
             return false;
         }
         if (hitBpmPlus(sx, sy)) {
             int t = (int)_tempo + DEP_BPM_STEP;
             if (t > DEP_BPM_MAX) t = DEP_BPM_MAX;
             _tempo = (uint16_t)t;
-            recomputeStepMs();
-            drawBpmValue();
-            _d.paintLater();
+            retimeLoop();
             return false;
         }
-        if (hitImport(sx, sy)) {
-            auditionStop();
-            _importRequested = true;
-            return true;   // main loop opens drum-track import overlay
+        if (hitBlockMinus(sx, sy)) { changeBlock(-1); return false; }
+        if (hitBlockPlus (sx, sy)) { changeBlock(+1); return false; }
+        if (hitSound(sx, sy)) {
+            _organRequested = true;
+            return true;   // main loop opens the organ page; the loop plays on
         }
         if (hitAddDrum(sx, sy)) {
             auditionStop();
@@ -1061,102 +1098,4 @@ bool DrumEditorPage::poll() {
     }
 
     return false;
-}
-
-// ── Drum-track import (drum-editor mode) ─────────────────────────────────────
-
-void DrumEditorPage::importBlock(const DrumPatternFile& file, int blockIdx,
-                                 int kitIdx) {
-    const DrumPatternBlock* blk = file.block(blockIdx);
-    if (!blk) return;
-
-    // The gm_map.txt fetched by DrumTrackImportPage isn't visible here, so
-    // fall back to the hardcoded defaults — same table both pages share at
-    // session start.  If the user customised gm_map.txt the import-page
-    // already loaded those overrides for its own preview, but importing
-    // through the drum editor uses the defaults.  Good enough until we
-    // share the parsed map.
-    static const DrumGmMap kGmDefaults;
-
-    Pattern& pp = pat();
-    NoteGrid g(_song.notePool, &_song.noteFreeHead, &pp.noteHead);
-
-    // 1) Clear all ch10 notes in this pattern.
-    for (int c = 1; c < MAX_COLUMNS; c++) {
-        if (!isDrumColumn(_song, c)) continue;
-        for (uint8_t r = 0; r < pp.length; r++) g.clear(r, (uint8_t)c);
-        _resyncMask |= (1u << c);
-    }
-
-    // 2) Apply the chosen kit's program to every ch10 column.  Columns
-    //    that get freshly allocated in step 3 inherit the kit at allocation
-    //    time (allocateNewDrumColumn writes program 0; patch below).
-    uint8_t kitProgram = (kitIdx >= 0 && kitIdx < DRUM_KIT_COUNT)
-                        ? DRUM_KITS[kitIdx].program : 0;
-    for (int c = 1; c < MAX_COLUMNS; c++) {
-        if (_song.columns[c].midiChannel != DRUM_MIDI_CHANNEL) continue;   // the organ has no kits
-        if (_song.columns[c].program == kitProgram) continue;
-        _song.columns[c].program = kitProgram;
-        if (gServerPairing.isPaired()) {
-            gServerPairing.sendSongPatch(_song, &_song.columns[c],
-                                          sizeof(ColumnSettings));
-        }
-    }
-
-    // 3) Walk active instruments in the block and place each hit using the
-    //    standard allocation rules.  Block has 16 steps; repeat-then-truncate
-    //    to fill the pattern length (mirrors DrumTrackImportPage's behaviour).
-    int activeIdx[DRUM_PATTERN_MAX_INSTRS];
-    int activeN = blk->activeIndices(activeIdx, DRUM_PATTERN_MAX_INSTRS);
-
-    for (int i = 0; i < activeN; i++) {
-        const DrumPatternInstr& instr = blk->instrs[activeIdx[i]];
-        const DrumGmEntry* m = kGmDefaults.find(instr.code);
-        if (!m) continue;
-        int trackerInt = (int)m->midiNote - TRACKER_TO_MIDI_OFFSET;
-        if (trackerInt < 1 || trackerInt > NOTE_MAX) continue;
-        uint8_t trackerNote = (uint8_t)trackerInt;
-
-        for (uint8_t r = 0; r < pp.length; r++) {
-            uint8_t step = (uint8_t)(r % DRUM_PATTERN_STEPS);
-            if (!instr.hits[step]) continue;
-
-            int col = findColumnForPlace(r, trackerNote);
-            if (col < 0) break;   // out of columns
-
-            // If allocateNewDrumColumn just ran, force the kit's program in too.
-            if (_song.columns[col].program != kitProgram) {
-                _song.columns[col].program = kitProgram;
-                if (gServerPairing.isPaired()) {
-                    gServerPairing.sendSongPatch(_song, &_song.columns[col],
-                                                  sizeof(ColumnSettings));
-                }
-            }
-
-            Note n = {};
-            n.note     = trackerNote;
-            n.velocity = m->velocity;
-            n.effect   = 0;
-            n.param    = 0;
-            if (!g.set(r, (uint8_t)col, n)) break;
-            _resyncMask |= (1u << col);
-        }
-    }
-
-    // 4) Full per-row resync for every touched ch10 column.  This covers both
-    //    new note writes AND the cleared cells from step 1 (which the server
-    //    otherwise wouldn't learn about).
-    if (gServerPairing.isPaired()) {
-        for (int c = 1; c < MAX_COLUMNS; c++) {
-            if (!(_resyncMask & (1u << c))) continue;
-            for (uint8_t r = 0; r < pp.length; r++) {
-                gServerPairing.sendNoteSet(_song, _patIdx, r, (uint8_t)c);
-            }
-        }
-    }
-
-    // 5) Re-derive lane list + cell-on matrix from the new column data.
-    rebuildLanes();
-    recomputeGeometry();
-    setPage(0);
 }

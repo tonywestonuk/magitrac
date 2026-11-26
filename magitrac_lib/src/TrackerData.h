@@ -231,14 +231,27 @@ struct Song {
     uint16_t   transposeChMask;    // bit n = MIDI channel (n+1) follows performer transpose; default 0xFDFF (all except ch 10)
     PerfPadConfig perfPads[PERF_PAD_COUNT];  // performance mode pad config
     OrganPatch organ;              // one-organ-per-song patch (v20+; flags=0 in older songs)
-    uint8_t    flags;              // SONG_FLAG_* bits (was _songPad, always 0 in
-                                   // older songs → reads as all-off; no format
-                                   // bump).  LAST tail byte: the next new field
-                                   // needs a real SONG_FILE_VERSION bump.
+    uint8_t    flags;              // SONG_FLAG_* bits + the forward channel (was
+                                   // _songPad, always 0 in older songs → reads as
+                                   // all-off; no format bump).  LAST tail byte: a
+                                   // new field needs a real SONG_FILE_VERSION bump.
 };
 
 // Song::flags bits.
 #define SONG_FLAG_MIDI_CLOCK 0x01  // emit 24-PPQN MIDI clock (+ Start/Stop) while playing
+// Bits 1-5: MIDI-in notes outside midiInNoteMin..Max are forwarded to MIDI out
+// on this channel (1-16; 0 = OFF), e.g. to play another synth from the keys
+// the sequencer doesn't use.  Bits 6-7 are free.
+#define SONG_FWD_CH_SHIFT    1
+#define SONG_FWD_CH_MASK     0x3E
+static inline uint8_t songFwdChannel(const Song& s) {
+    uint8_t ch = (uint8_t)((s.flags & SONG_FWD_CH_MASK) >> SONG_FWD_CH_SHIFT);
+    return ch <= 16 ? ch : 0;
+}
+static inline void songSetFwdChannel(Song& s, uint8_t ch) {
+    if (ch > 16) ch = 0;
+    s.flags = (uint8_t)((s.flags & ~SONG_FWD_CH_MASK) | (ch << SONG_FWD_CH_SHIFT));
+}
 
 // ── Helper functions ──────────────────────────────────────────────────────────
 
@@ -324,3 +337,5 @@ struct SongFileHeader {
 // Fills *song with safe defaults: an empty note pool and one empty 16-row
 // pattern (no demo notes).
 void initSong(Song* song);
+// The name NEW gives a song.  It has no file until SAVE AS names one.
+#define SONG_UNTITLED_NAME "Untitled"

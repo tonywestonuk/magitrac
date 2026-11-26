@@ -1,5 +1,5 @@
 #include "ServerPairing.h"
-#include "Autosave.h"
+#include "SongDoc.h"
 #include "NoteGrid.h"
 #include "PairNVS.h"
 #include "MagiCommsEspNow.h"
@@ -383,9 +383,11 @@ bool ServerPairing::confirmPairCode() {
                     IPAddress(MAGI_SERVER_IP_0, MAGI_SERVER_IP_1,
                               MAGI_SERVER_IP_2, MAGI_SERVER_IP_3),
                     IPAddress(255, 255, 255, 0));
+        WiFi.setScanMethod(WIFI_FAST_SCAN);
     } else {
         WiFi.config(IPAddress((uint32_t)0), IPAddress((uint32_t)0),
                     IPAddress((uint32_t)0));
+        WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);   // strongest AP, as at boot
     }
     WiFi.begin(ssid, psk);
     WiFi.setAutoReconnect(true);
@@ -533,11 +535,14 @@ bool ServerPairing::sendCancelQueue() {
     return _sendLocked(&msg, sizeof(msg));
 }
 
-bool ServerPairing::sendPreviewStart(uint8_t pattern, uint8_t col) {
+bool ServerPairing::sendPreviewStart(uint8_t pattern, uint8_t col, uint16_t rowMs,
+                                     uint8_t flags) {
     if (_pairState != PairClientState::SUCCESS) return false;
     MsgPreviewStart msg;
     msg.pattern = pattern;
     msg.col     = col;
+    msg.rowMs   = rowMs;
+    msg.flags   = flags;
     return _sendLocked(&msg, sizeof(msg));
 }
 
@@ -725,7 +730,7 @@ bool ServerPairing::sendAuditionProgram(uint8_t channel, uint8_t program) {
     return _sendLocked(&msg, sizeof(msg));
 }
 
-bool ServerPairing::sendSaveActive(const char* name, bool isAutosave) {
+bool ServerPairing::sendSaveActive(const char* name, bool isAutosave, bool replace) {
     if (_pairState != PairClientState::SUCCESS) return false;
     if (!gMagiLink.isConnected()) return false;
     if (!name || !name[0]) return false;
@@ -733,6 +738,7 @@ bool ServerPairing::sendSaveActive(const char* name, bool isAutosave) {
     memset(msg.name, 0, sizeof(msg.name));
     strncpy(msg.name, name, sizeof(msg.name) - 1);
     msg.is_autosave = isAutosave ? 1 : 0;
+    msg.replace     = replace ? 1 : 0;
     // Drop any stale result under the mutex, before the frame goes out: the
     // worker cannot dispatch the server's MSG_SAVE_RESULT until we release.
     gMagiLink.acquireMutex();
@@ -757,6 +763,7 @@ bool ServerPairing::sendSetOff() {
 }
 
 bool ServerPairing::sendSongToServer(const char* name, const Song* song) {
+    if (!name || !name[0]) markSongDirty();   // a structural edit
     if (_pairState != PairClientState::SUCCESS) return false;
     if (!gMagiLink.isConnected()) return false;
 
@@ -1043,6 +1050,10 @@ bool ServerPairing::saveResultOk() const {
 
 bool ServerPairing::saveResultIsAutosave() const {
     return _saveResultIsAutosave;
+}
+
+bool ServerPairing::saveResultExists() const {
+    return _saveResultExists;
 }
 
 const char* ServerPairing::saveResultName() const {
@@ -1349,6 +1360,7 @@ void ServerPairing::_onMagiLinkSongMessage(const uint8_t* msg, size_t len) {
             _songRecvExpected = h->total_size;
             memcpy(_pushIncomingFile, h->name, sizeof(_pushIncomingFile));
             _pushIncomingFile[sizeof(_pushIncomingFile) - 1] = '\0';
+            _pushIncomingDirty = (h->dirty != 0);
             _setBrowseState(BrowseState::WAITING_SONG);
             Serial.printf("[SP] song push start: %u bytes, file '%s'\n",
                           (unsigned)_songRecvExpected, _pushIncomingFile);
@@ -1377,6 +1389,7 @@ void ServerPairing::_onMagiLinkSongMessage(const uint8_t* msg, size_t len) {
                 // Name first, then SONG_READY — the UI reads it on that edge.
                 memcpy(_pushedSongFile, _pushIncomingFile, sizeof(_pushedSongFile));
                 _pushedSongFile[sizeof(_pushedSongFile) - 1] = '\0';
+                _pushedSongDirty = _pushIncomingDirty;
                 _setBrowseState(BrowseState::SONG_READY);
                 _songRecvExpected = 0;
             }
@@ -1419,6 +1432,7 @@ void ServerPairing::_onMagiLinkSongMessage(const uint8_t* msg, size_t len) {
             const MsgSaveResult* r = (const MsgSaveResult*)msg;
             _saveResultOk         = (r->ok != 0);
             _saveResultIsAutosave = (r->is_autosave != 0);
+            _saveResultExists     = (r->exists != 0);
             memcpy(_saveResultName, r->name, sizeof(_saveResultName));
             _saveResultName[sizeof(_saveResultName) - 1] = '\0';
             _saveResultPending    = true;

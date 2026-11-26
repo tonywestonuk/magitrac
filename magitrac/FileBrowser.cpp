@@ -107,15 +107,17 @@ void FileBrowser::drawHeader() {
 void FileBrowser::drawFooter() {
     _d.drawFastHLine(0, FB_FOOT_Y, 960, COL_BLACK);
 
-    bool saveEnabled = (_loadedName[0] != '\0');
+    // With no opened file SAVE still works: it asks for a name, as SAVE AS.
     char saveLabel[32] = "SAVE";
-    if (saveEnabled)
+    if (_loadedName[0] != '\0')
         snprintf(saveLabel, sizeof(saveLabel), "SAVE %s", _loadedName);
 
     uiButton(_d, FB_NEW_X,    FB_FBTN_Y, FB_NEW_W,    FB_FBTN_H,
              "NEW",     COL_WHITE, COL_BLACK, 3);
+    // A long name drops to the small font (12 px a character, not 18).
+    uint8_t saveSize = (int)strlen(saveLabel) * 18 <= FB_SAVE_W - 16 ? 3 : 2;
     uiButton(_d, FB_SAVE_X,   FB_FBTN_Y, FB_SAVE_W,   FB_FBTN_H,
-             saveLabel, COL_WHITE, saveEnabled ? COL_BLACK : COL_DKGREY, 3);
+             saveLabel, COL_WHITE, COL_BLACK, saveSize);
     uiButton(_d, FB_SAVEAS_X, FB_FBTN_Y, FB_SAVEAS_W, FB_FBTN_H,
              "SAVE AS", COL_WHITE, COL_BLACK, 3);
 }
@@ -373,7 +375,6 @@ bool FileBrowser::hitNew(int sx, int sy) const {
            sy >= FB_FBTN_Y  && sy < FB_FBTN_Y  + FB_FBTN_H;
 }
 bool FileBrowser::hitSave(int sx, int sy) const {
-    if (_loadedName[0] == '\0') return false;
     return sx >= FB_SAVE_X  && sx < FB_SAVE_X  + FB_SAVE_W &&
            sy >= FB_FBTN_Y  && sy < FB_FBTN_Y  + FB_FBTN_H;
 }

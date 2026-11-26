@@ -216,6 +216,7 @@ void pairingOnMagiLinkDisconnected() {
     if (serverMode != SERVER_CONNECTED) return;
     serverMode      = SERVER_STANDALONE;
     needsFullRedraw = true;
+    sequencerStopPreview();   // an editor's loop: nobody left to stop it
     Serial.println("[PAIR] MagiLink session ended");
 }
 

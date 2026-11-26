@@ -175,7 +175,7 @@ static inline int32_t procFormant(int32_t s, int sound, int gainSlider) {
 
 // One output sample, int16-scaled, before the organ envelope/master gain.
 // `atk` is the ATTACK slider 0..8 (noise transient amount).  Inline — this
-// runs 32 kHz × voices inside the synth loop.
+// runs at the codec rate × voices inside the synth loop.
 static inline int32_t procSample(int sound, ProcVoiceState& ps,
                                  const int16_t* sc, int atk) {
     (void)sound;   // sound-agnostic: per-sound character lives in noteOn/blockPrep

@@ -55,8 +55,10 @@ Two bottom-of-the-keyboard specials: **A-0 deletes** the cell,
 ### Saving
 
 Edits stream to the server live; separately, 30 seconds after your last
-edit a small "Saving…" appears bottom-left and the server writes the song
-to its SD card. Explicit SAVE / SAVE AS lives in the song browser.
+edit a small "Saving…" appears bottom-left and the server writes a draft
+to `/autosave` on its SD card (an untitled song as `Untitled`). Your songs
+in `/songs` change only when you SAVE or SAVE AS, in the song browser. A
+draft isn't a save: the song still counts as having unsaved changes.
 
 ## The menu
 
@@ -66,13 +68,31 @@ Tap "MENU" for the main menu: **SONG** (song settings), **INSTRUMENTS**,
 
 ## Song browser (tap the song name)
 
-Lists the songs on the server (bold = currently loaded); drag to scroll.
+Lists the songs on the server (bold = the opened song); drag to scroll.
+It works like files in a PC application: the song you're editing has an
+*opened file*, the song you loaded or last saved as. The server starts
+with a blank song called **Untitled**, which has no file.
 
-- **Tap a song** to load it — if you have unsaved changes you're asked
-  "SAVE CHANGES TO &lt;name&gt;?" first.
-- **NEW** — name a new blank song (duplicates rejected).
-- **SAVE** / **SAVE AS** — write to the server under the current / a new
-  name.
+- **Tap a song** to open it. If the song in memory has unsaved changes
+  (any change at all, for an untitled song) you're asked
+  "SAVE CHANGES TO &lt;name&gt;?" first: **YES** saves it (asking for a
+  name if it has no file), **NO** lets the changes go, **CANCEL** stays
+  where you were. The new song only loads once the save has been written
+  and checked; if it fails, nothing is replaced.
+- **NEW** — start again with a blank **Untitled** song. Nothing is written
+  to the card until you save it. Unsaved changes get the same question.
+- **SAVE** — write the song back to its opened file. An untitled song has
+  none, so SAVE asks for a name, like SAVE AS.
+- **SAVE AS** — type a name: the song is renamed to it, saved under it, and
+  that becomes its opened file. If another song already has the name you're
+  asked "REPLACE &lt;name&gt;?" (NO goes back to the name).
+
+Names are up to 19 characters: upper and lower case letters, digits,
+spaces, `-` and `_` (the keyboard greys out the rest; **123** shows the
+digits). Spaces at either end are dropped.
+
+Starting a song from a setlist asks the same "SAVE CHANGES?" question
+first.
 - **DEL** — toggles delete mode; tapping a song then asks
   "DELETE SERVER FILE?".
 
@@ -142,10 +162,15 @@ Everything about the current block:
 
 **Drum Editor** (from Block Settings) — an X-grid drum machine view: one
 lane per drum, tap cells to toggle hits, **+ DRUM** adds a lane from a GM
-drum picker (with audition), **PLAY** loops the pattern through the server
-synth while you work.
+drum picker (with audition), **-** / **+** either side of BLOCK in the header
+move to the previous / next block (a playing loop follows), **PLAY** loops
+the pattern's drums while you work. The server plays the loop itself, so its timing holds even on a busy
+WiFi network; hits you add or remove play on its next pass. When the organ
+is the 808 or CR78, **808 SOUND** / **CR78 SOUND** opens the organ page on
+its drum settings with the loop still playing, so you hear each tweak; BACK
+returns to the grid.
 
-**Import** (from the Drum Editor or Column Editor) — reads
+**Import** (from the Column Editor) — reads
 drum-patterns.com-style text files from the `/drumtracks/` folder on the
 **server's SD card** (copy them on with the card in a computer). Pick a
 file, pick which pattern block from it, choose a kit, audition, and IMPORT

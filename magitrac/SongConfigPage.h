@@ -35,7 +35,7 @@ static const int SC_CLK_H       = SC_HDR_H - 12;
 static const int SC_BPM_LBL_Y   = SC_HDR_H;
 static const int SC_BPM_LBL_H   = 20;
 static const int SC_BPM_Y       = SC_BPM_LBL_Y + SC_BPM_LBL_H;   // 70
-static const int SC_BPM_ROW_H   = 50;
+static const int SC_BPM_ROW_H   = 44;
 static const int SC_NUM_BPM     = 3;
 
 static const int SC_ROW_LABEL_X = 30;
@@ -47,17 +47,18 @@ static const int SC_ROW_BTN_W   = 75;
 static const int SC_ROW_BTN_H   = 38;
 
 // ── MIDI IN section (same row height as BPM) ─────────────────────────────────
-static const int SC_MI_LBL_Y    = SC_BPM_Y + SC_NUM_BPM * SC_BPM_ROW_H;  // 220
+static const int SC_MI_LBL_Y    = SC_BPM_Y + SC_NUM_BPM * SC_BPM_ROW_H;  // 202
 static const int SC_MI_LBL_H    = 20;
-static const int SC_MI_Y        = SC_MI_LBL_Y + SC_MI_LBL_H;              // 240
-static const int SC_MI_ROW_H    = 50;
-static const int SC_NUM_MI      = 3;
+static const int SC_MI_Y        = SC_MI_LBL_Y + SC_MI_LBL_H;              // 222
+static const int SC_MI_ROW_H    = 44;
+static const int SC_NUM_MI      = 4;   // CHANNEL, NOTE LOW, NOTE HIGH, OTHER NOTES TO
+static const int SC_MI_FWD      = 3;   // the forward-channel row (a stepper, like CHANNEL)
 
 // ── SLOT ENABLE section ───────────────────────────────────────────────────────
-static const int SC_SL_LBL_Y    = SC_MI_Y + SC_NUM_MI * SC_MI_ROW_H;     // 390
+static const int SC_SL_LBL_Y    = SC_MI_Y + SC_NUM_MI * SC_MI_ROW_H;     // 398
 static const int SC_SL_LBL_H    = 20;
-static const int SC_SL_Y        = SC_SL_LBL_Y + SC_SL_LBL_H;             // 410
-static const int SC_SL_H        = 80;
+static const int SC_SL_Y        = SC_SL_LBL_Y + SC_SL_LBL_H;             // 418
+static const int SC_SL_H        = 72;
 static const int SC_SL_BTN_W    = 160;
 static const int SC_SL_BTN_H    = 60;
 static const int SC_SL_GAP      = 20;

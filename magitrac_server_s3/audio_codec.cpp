@@ -32,8 +32,7 @@
 static M5ModuleAudio sDev;
 static bool          sReady = false;
 
-// Low-latency I2S.  M5's library defaults to a 6×240-frame DMA pool (~45 ms at
-// 32 kHz) which dominates the note→sound latency.  We let M5 do the ES8388 /
+// Low-latency I2S.  M5's library defaults to a ~45 ms DMA pool, which dominates the note→sound latency.  We let M5 do the ES8388 /
 // STM32 register setup over I2C (its codec-only begin() overload), but drive
 // the audio data path ourselves through a small DMA pool for ~8 ms latency.
 // TX and RX are independent handles on the same controller (full-duplex), so
@@ -52,6 +51,7 @@ static i2s_chan_handle_t sRx = nullptr;
 // detection alike.  Written straight to the codec (the library keeps its
 // ES8388 object private); nothing in the library rewrites them after begin().
 #define ES8388_I2C_ADDR   0x10
+#define ES_MASTERMODE     0x08   // [7] master/slave [6] MCLK ÷2
 #define ES_ADCCONTROL10   0x12   // [7:6] ALCSEL (00 = off) [5:3] max gain [2:0] min gain
 #define ES_ADCCONTROL14   0x16   // [7:3] gate threshold [2:1] gate type [0] gate enable
 #define ES_ALC_OFF        0x2A   // ALCSEL 00; the gain limits as the library had them
@@ -91,7 +91,10 @@ static void configureCodec() {
     sDev.setSpeakerVolume(100);
     sDev.setSpeakerOutput(DAC_OUTPUT_ALL);       // OUT1 + OUT2 — speaker + line out (live amp needs OUT2)
     sDev.setBitsSample(ES_MODULE_ADC_DAC, BIT_LENGTH_16BITS);
-    sDev.setSampleRate(SAMPLE_RATE_32K);
+    sDev.setSampleRate(AUDIO_CODEC_RATE_HZ == 44100 ? SAMPLE_RATE_44K : SAMPLE_RATE_32K);
+    // The library's 44.1 kHz setting halves MCLK for a 512 fs clock; ours is
+    // the I2S default 256 fs, which its ratio register (256) already expects.
+    esWrite(ES_MASTERMODE, 0x00);                // slave, MCLK undivided
     sDev.setMICStatus(AUDIO_MIC_OPEN);            // belt-and-braces re-assert
     disableAlcAndGate();
 }
@@ -100,9 +103,9 @@ static void configureCodec() {
 // SMALL is the low-latency pool for the live organ.  We switch between them at
 // runtime (organ active vs not) — the two are never streaming at once.
 #define DMA_LARGE_DESC 6
-#define DMA_LARGE_LEN  240               // 6×240 = 1440 frames ≈ 45 ms
+#define DMA_LARGE_LEN  audioAt32k(240)   // ≈ 45 ms (6×240 frames at 32 kHz)
 #define DMA_SMALL_DESC 4
-#define DMA_SMALL_LEN  64                // 4×64  = 256  frames ≈ 8 ms
+#define DMA_SMALL_LEN  audioAt32k(64)    // ≈ 8 ms, two organ blocks
 
 static volatile bool s_reconfiguring = false;
 static bool          s_lowLatency    = false;
@@ -216,8 +219,9 @@ bool audioCodecInit() {
 
     bool alcOff = false;
     for (int attempt = 0; attempt < 3 && !alcOff; attempt++) alcOff = disableAlcAndGate();
-    Serial.printf("[CODEC] ES8388 ready @ 32 kHz / 16-bit stereo; mic-bias verified=%d; "
+    Serial.printf("[CODEC] ES8388 ready @ %lu Hz / 16-bit stereo (0x08=%02X); mic-bias verified=%d; "
                   "ALC+gate off=%d (0x12=%02X 0x16=%02X)\n",
+                  (unsigned long)AUDIO_CODEC_RATE_HZ, esRead(ES_MASTERMODE),
                   biasOk ? 1 : 0, alcOff ? 1 : 0, esRead(ES_ADCCONTROL10), esRead(ES_ADCCONTROL14));
 
     sReady = true;       // bias verify is non-fatal; the I2S init above is the hard gate

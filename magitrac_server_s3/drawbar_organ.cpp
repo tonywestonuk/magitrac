@@ -11,6 +11,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include <Preferences.h>
 #include "MagiMsg.h"   // ORGAN_SOUND_VALUES
 
@@ -18,20 +19,28 @@
 #define ORGAN_VOICES   12        // max simultaneous notes
 #define SINE_BITS      10        // table size = 1 << SINE_BITS
 #define SINE_SIZE      (1 << SINE_BITS)
-#define BLOCK_FRAMES   128       // stereo frames per codec write (~4 ms @ 32 kHz)
+#define BLOCK_FRAMES   AUDIO_BLOCK_FRAMES   // stereo frames per codec write (4 ms)
+static_assert(BLOCK_FRAMES <= DRUM_BLOCK_MAX && BLOCK_FRAMES <= CR78_BLOCK_MAX,
+              "the drum machines' per-block buffers are smaller than the organ's block");
+
+// Everything below that counts samples was tuned at 32 kHz; audioAt32k()
+// (audio_codec.h) keeps its time at whatever rate the codec runs.
 
 // Tonewheel model tuning.
 static const float   TW_TOP_HZ   = 6000.0f;  // highest tonewheel; partials above fold down an octave
-static const int32_t CLICK_DECAY = 170;      // Q15 per sample → ~6 ms click decay
+static const int32_t CLICK_DECAY =           // Q15 per sample → ~6 ms click decay
+    (int32_t)((170LL * 32000 + AUDIO_CODEC_RATE_HZ / 2) / AUDIO_CODEC_RATE_HZ);
 
 // ── Effects (global — apply to whichever organ type) ──────────────────────────
 // Vibrato/chorus scanner: 0=off, 1..3 = V1/V2/V3 (vibrato, wet only),
 // 4..6 = C1/C2/C3 (chorus, dry+wet).  A motor-driven scanner sweeping a tapped
 // delay line, modelled as one LFO-swept fractional delay.
 #define CHORUS_LEN 128                                // power of 2 (samples)
-static const uint32_t CHORUS_LFO_INC  = 926102;       // ~6.9 Hz @ 32 kHz
-static const int      CHORUS_BASE_Q8  = 12 << 8;      // base delay (8.8 fixed)
-static const int      CHORUS_DEPTH_Q8 = 36 << 8;      // max sweep depth (scaled by level)
+static const uint32_t CHORUS_LFO_INC  =               // ~6.9 Hz
+    (uint32_t)(6.9 * 4294967296.0 / AUDIO_CODEC_RATE_HZ);
+static const int      CHORUS_BASE_Q8  = audioAt32k(12 << 8);   // base delay (8.8 fixed)
+static const int      CHORUS_DEPTH_Q8 = audioAt32k(36 << 8);   // max sweep depth (scaled by level)
+static_assert((CHORUS_BASE_Q8 + CHORUS_DEPTH_Q8) / 256 + 1 < CHORUS_LEN, "chorus sweep past its line");
 static int16_t  s_chorusBuf[CHORUS_LEN];
 static int      s_chorusWi  = 0;
 static uint32_t s_chorusLfo = 0;
@@ -43,8 +52,9 @@ static uint32_t s_chorusLfo = 0;
 static const float LESLIE_SLOW_HZ     = 0.8f;
 static const float LESLIE_FAST_HZ     = 6.6f;
 static const int   LESLIE_AM_Q15      = 9830;         // 0.30 tremolo depth
-static const int   LESLIE_DOP_BASE_Q8 = 8 << 8;
-static const int   LESLIE_DOP_DEPTH_Q8= 24 << 8;      // ~0.75 ms Doppler sweep
+static const int   LESLIE_DOP_BASE_Q8 = audioAt32k(8 << 8);
+static const int   LESLIE_DOP_DEPTH_Q8= audioAt32k(24 << 8);   // ~0.75 ms Doppler sweep
+static_assert((LESLIE_DOP_BASE_Q8 + LESLIE_DOP_DEPTH_Q8) / 256 + 1 < LESLIE_LEN, "Leslie sweep past its line");
 static int16_t  s_leslieBuf[LESLIE_LEN];
 static int      s_leslieWi    = 0;
 static uint32_t s_lesliePhase = 0;
@@ -57,19 +67,20 @@ static const float DRIVE_GAIN = 1.8f;
 // feedback combs + 3 series allpasses per channel, mono-fed, with the right
 // channel's delays offset (+23 samples, freeverb's "stereospread") so the tail
 // decorrelates into width.  Lengths are the classic 44.1 kHz tunings rescaled
-// to 32 kHz.  ~33 KB of int16 delay lines, ~150 int ops/sample — the wash that
-// fills the spectrum valleys ("spacy"), which no dry voice tweak can.
+// to 32 kHz (and from there to the codec's rate).  ~33 KB of int16 delay lines
+// at 32 kHz, ~45 KB at 44.1 kHz; ~150 int ops/sample — the wash that fills the
+// spectrum valleys ("spacy"), which no dry voice tweak can.
 #define RV_COMBS 6
 #define RV_APS   3
-#define RV_COMB_MAX 1140
-#define RV_AP_MAX   428
+#define RV_COMB_MAX audioAt32k(1140)
+#define RV_AP_MAX   audioAt32k(428)
 static const int16_t RV_COMB_LEN[2][RV_COMBS] = {
-    {  809,  877,  937, 1007, 1061, 1117 },
-    {  832,  900,  960, 1030, 1084, 1140 },
+    { audioAt32k(809), audioAt32k(877), audioAt32k(937), audioAt32k(1007), audioAt32k(1061), audioAt32k(1117) },
+    { audioAt32k(832), audioAt32k(900), audioAt32k(960), audioAt32k(1030), audioAt32k(1084), audioAt32k(1140) },
 };
 static const int16_t RV_AP_LEN[2][RV_APS] = {
-    { 405, 321, 247 },
-    { 428, 344, 270 },
+    { audioAt32k(405), audioAt32k(321), audioAt32k(247) },
+    { audioAt32k(428), audioAt32k(344), audioAt32k(270) },
 };
 static int16_t s_rvCombBuf[2][RV_COMBS][RV_COMB_MAX];
 static int16_t s_rvApBuf[2][RV_APS][RV_AP_MAX];
@@ -78,7 +89,8 @@ static int16_t s_rvCombPos[2][RV_COMBS];
 static int16_t s_rvApPos[2][RV_APS];
 // Per-mode voicing: room = tighter/darker, hall = the long spacy wash.
 static const int RV_FB_Q15[3]   = { 0, 26214, 29491 };  // comb feedback .80/.90
-static const int RV_DAMP_Q8[3]  = { 0,    90,     64 }; // LP amount .35/.25
+static const int RV_DAMP_Q8[3]  = { 0,    90,     64 }; // LP amount .35/.25 (at 32 kHz)
+static int s_rvDampQ8[3];                                // the same cutoffs at this rate (organInit)
 static const int RV_WET_Q15[3]  = { 0, 19661, 29491 };  // wet mix   .60/.90
 static const int RV_IN_Q15 = 655;                       // input scale ~0.02
 
@@ -431,6 +443,7 @@ static volatile uint8_t s_synthParam[ORGAN_SYNTH_PARAMS];
 static SynthBlock s_synthBlk;
 static float      s_synthBuf[BLOCK_FRAMES];   // this block's SYNTH (or 808) voices, summed
 static float      s_drumBufR[BLOCK_FRAMES];   // the drum machines: s_synthBuf is left, this is right
+static DrumBusState s_drumBus;                 // their bus limiter's gain
 static float      s_drumVoiceBuf[BLOCK_FRAMES];   // one panned drum voice before it is placed
 static uint32_t   s_synthUs = 0;              // time spent rendering them (load log)
 
@@ -888,8 +901,7 @@ static void renderBlock(int16_t* out) {
             else v.env = (int32_t)(drumLevel(v.drum) * 32767.0f);
             drumVoicePlace(v.pan);
         }
-        drumBus(s_synthBuf, BLOCK_FRAMES);
-        drumBus(s_drumBufR, BLOCK_FRAMES);
+        drumBus(s_synthBuf, s_drumBufR, BLOCK_FRAMES, s_drumBus, (float)AUDIO_CODEC_RATE_HZ);
         s_synthUs = (uint32_t)(esp_timer_get_time() - t0);
     }
     // The CR78: the same again, through the same limiter.
@@ -917,8 +929,7 @@ static void renderBlock(int16_t* out) {
             else v.env = (int32_t)(cr78Level(v.cr) * 32767.0f);
             drumVoicePlace(v.pan);
         }
-        drumBus(s_synthBuf, BLOCK_FRAMES);
-        drumBus(s_drumBufR, BLOCK_FRAMES);
+        drumBus(s_synthBuf, s_drumBufR, BLOCK_FRAMES, s_drumBus, (float)AUDIO_CODEC_RATE_HZ);
         s_synthUs = (uint32_t)(esp_timer_get_time() - t0);
     }
 
@@ -949,7 +960,7 @@ static void renderBlock(int16_t* out) {
 
     int rvb      = s_reverb;
     int rvFb     = RV_FB_Q15[rvb];
-    int rvDamp   = RV_DAMP_Q8[rvb];
+    int rvDamp   = s_rvDampQ8[rvb];
     int rvWet    = RV_WET_Q15[rvb];
 
     // Leslie rotor speed ramps toward its target (inertia on a slow/fast/stop switch).
@@ -1290,12 +1301,14 @@ static void organTaskFn(void*) {
         if (s_voiceCount > ldVoices) ldVoices = s_voiceCount;
         if ((uint32_t)(millis() - ldSince) >= 1000) {
             if (ldVoices > 0 || ldLate > 0)
-                Serial.printf("[ORGAN] render avg %lu%% (synth %lu%%) max %lu%% of %lu us, voices up to %d, late %lu/%lu, type %d sound %d\n",
+                Serial.printf("[ORGAN] render avg %lu%% (synth %lu%%) max %lu%% of %lu us, voices up to %d, late %lu/%lu, type %d sound %d, int heap %u (low %u)\n",
                               (unsigned long)(ldSum * 100 / (ldN * BLOCK_US)),
                               (unsigned long)(ldSynth * 100 / (ldN * BLOCK_US)),
                               (unsigned long)(ldMax * 100 / BLOCK_US), (unsigned long)BLOCK_US,
                               ldVoices, (unsigned long)ldLate, (unsigned long)ldN,
-                              (int)s_type, (int)s_procSel);
+                              (int)s_type, (int)s_procSel,
+                              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                              (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
             ldSum = ldMax = ldN = ldLate = ldSynth = 0;
             ldVoices = 0;
             ldSince = millis();
@@ -1306,6 +1319,11 @@ static void organTaskFn(void*) {
 
 // ── Public API ────────────────────────────────────────────────────────────────
 void organInit() {
+    // Reverb damping: a one-pole keeps its cutoff when its per-sample
+    // coefficient d becomes d^(32 kHz / rate).
+    for (int i = 0; i < 3; i++)
+        s_rvDampQ8[i] = (int)lrintf(256.0f * powf(RV_DAMP_Q8[i] / 256.0f,
+                                                   32000.0f / (float)AUDIO_CODEC_RATE_HZ));
     for (int i = 0; i < SINE_SIZE; i++)
         sineTab[i] = (int16_t)lrintf(32767.0f * sinf(2.0f * PI * i / SINE_SIZE));
     // Tonewheel waveform: a quasi-sine wheel.  Find the peak first, then
@@ -1355,7 +1373,10 @@ void organInit() {
     s_evtQueue = xQueueCreate(64, sizeof(OrganEvent));
     // 6144: sized when the render path grew floats (formant biquad) + the PROC
     // noteOn path (soft-double powf) — 4096 left thin margin.
-    xTaskCreatePinnedToCore(organTaskFn, "ORGAN", 6144, nullptr, 5, nullptr, 0);  // Core 0
+    // Core 1, below the MIDI task (priority 10): on core 0 WiFi, lwIP and the
+    // mic task all preempt it; here only the MIDI task does, and that still
+    // runs the moment its tick wakes it.
+    xTaskCreatePinnedToCore(organTaskFn, "ORGAN", 6144, nullptr, 5, nullptr, 1);
 }
 
 void organSetActive(bool on) {

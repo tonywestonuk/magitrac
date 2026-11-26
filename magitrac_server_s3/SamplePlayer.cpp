@@ -22,7 +22,7 @@
 // independent DMA channels.
 //
 // WAVs are 16-bit PCM, mono or stereo, at arbitrary sample rates.  We linear-
-// interp resample to the codec's fixed 32 kHz; mono is duplicated to L+R,
+// interp resample to the codec's rate (AUDIO_CODEC_RATE_HZ); mono is duplicated to L+R,
 // stereo is resampled per-channel, then streamed via audioCodecPlay().
 
 static volatile bool             s_stop       = false;

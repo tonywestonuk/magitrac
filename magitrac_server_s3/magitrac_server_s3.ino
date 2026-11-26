@@ -1211,7 +1211,7 @@ static void midiTaskFn(void* /*pv*/) {
         sequencerTick();
         sequencerMidiClockTick();
         sequencerRawAuditionTick();
-        vTaskDelay(1);
+        sequencerMidiWait();
     }
 }
 
@@ -1287,12 +1287,20 @@ int serverWifiBringUp() {
         // Clients find us via the periodic MSG_SERVER_ANNOUNCE broadcast
         // (see gAnnounceNextMs in loop()), so the address doesn't need to
         // be predictable from the client's side any more.
+        // Join the strongest access point of the network, not the first one
+        // a fast scan finds from channel 1 up: on a mesh that can be a far
+        // repeater (seen at -89 dBm) the client can't reach us through.
+        WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
         WiFi.begin(creds_ssid, creds_psk);
         WiFi.mode(WIFI_STA);
         // Match the AP path: drop 11b so our own TX bursts use shorter 11g/n
         // OFDM frames (less RF coupling into the audio path).  The external
         // AP owns the beacon interval here, so we can't change that.
         esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+        // No modem sleep: with it the router holds everything sent to us
+        // until we next wake (pings took 0.35-1.8 s), which delayed every
+        // client tap and timed out the client's connects after a reboot.
+        WiFi.setSleep(false);
     } else {
         Serial.printf("[SETUP] branch=NONE (hasCreds=%d apMode=%u) — hold the bezel 2 s to pair\n",
                       hasCreds ? 1 : 0, (unsigned)apMode);
@@ -1669,7 +1677,10 @@ void setup() {
     gLastInputMs = millis();
     fieldFlashScreen();   // dedicated FLASH screen if /firmware/ has a fresh bin
     drawScreen();
-    loadSong(cursor);
+    // commandsInit() left the blank Untitled song active; ready the sequencer
+    // for it as NEW does.  (No loadSong(cursor) here: cursor 0 is the OFF row,
+    // which would throw that song away.)
+    sequencerReset();
     crashSetBootStep(BS_DONE);
     crashSetPhase(CP_IDLE);   // main-context breadcrumb: out of boot, nothing in progress
 }
@@ -2065,6 +2076,12 @@ void loop() {
                     Serial.printf("[UDP] announce: sta %02X:%02X:%02X:%02X:%02X:%02X ap %02X:%02X:%02X:%02X:%02X:%02X\n",
                                   ann.staMac[0], ann.staMac[1], ann.staMac[2], ann.staMac[3], ann.staMac[4], ann.staMac[5],
                                   ann.apMac[0], ann.apMac[1], ann.apMac[2], ann.apMac[3], ann.apMac[4], ann.apMac[5]);
+                    // Which access point we joined: the client logs its own
+                    // on a failed connect (a mesh repeater can split them).
+                    if (mode == WIFI_STA)
+                        Serial.printf("[WIFI] joined bssid %s ch %d rssi %d ip %s\n",
+                                      WiFi.BSSIDstr().c_str(), (int)WiFi.channel(),
+                                      (int)WiFi.RSSI(), WiFi.localIP().toString().c_str());
                 }
                 gAnnounceUdp.beginPacket(gBroadcastIp, MAGI_PORT);
                 gAnnounceUdp.write((const uint8_t*)&ann, sizeof(ann));

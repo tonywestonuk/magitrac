@@ -4,14 +4,18 @@
 #include "gt911_lite.h"
 #include "TrackerData.h"
 
-class DrumPatternFile;   // DrumTrackParser.h — fwd-declared for importBlock()
-
 // ── DrumEditorPage ────────────────────────────────────────────────────────────
 // Step-grid view over a block's channel-10 columns.  Lanes derived from the
 // distinct drum notes present in those columns; placing a step writes through
 // to whichever ch10 column has a free slot (preferring one that already
 // carries the same drum).  Pages: blocks ≤32 rows = 1 page; 48 → 2×24; 64 →
-// 2×32.  Adding a lane opens an inline GM-drum picker.
+// 2×32.  Adding a lane opens an inline GM-drum picker.  BLOCK -/+ in the
+// header moves to the previous / next block without leaving the page.
+//
+// PLAY is the server's: it loops the block's drum columns at this page's BPM
+// (MSG_PREVIEW_START, PREVIEW_COL_DRUMS) and reports each row it plays; the
+// page only draws that playhead.  Edits reach the loop as note-sets, so it
+// plays them on its next pass.  Timing never crosses the WiFi.
 
 static const int DEP_W       = 960;
 static const int DEP_H       = 540;
@@ -21,6 +25,13 @@ static const int DEP_HOME_X  = 830;
 static const int DEP_HOME_W  = 130;
 static const int DEP_ADD_X   = 690;
 static const int DEP_ADD_W   = 130;
+
+// Block selector, centred in the header: [-] BLOCK nn/NN [+]
+static const int DEP_BLK_MINUS_X = 260;
+static const int DEP_BLK_LBL_X   = 330;
+static const int DEP_BLK_LBL_W   = 220;
+static const int DEP_BLK_PLUS_X  = 560;
+static const int DEP_BLK_BTN_W   = 60;
 
 // Page-nav buttons (only drawn for multi-page blocks)
 static const int DEP_PREV_X  = 10;
@@ -46,9 +57,10 @@ static const int DEP_BPM_STEP    = 5;
 static const int DEP_BPM_MIN     = 30;
 static const int DEP_BPM_MAX     = 300;
 
-// IMPORT button — opens the drum-pattern-file picker in drum-editor mode.
-static const int DEP_IMPORT_X    = 750;
-static const int DEP_IMPORT_W    = 200;
+// "808 SOUND" / "CR78 SOUND" — only while the organ is a drum machine: opens
+// the organ page on its drum settings, the loop still playing.
+static const int DEP_SOUND_X     = 720;
+static const int DEP_SOUND_W     = 230;
 
 // Grid geometry (pushed down to make room for the transport strip)
 static const int DEP_LBL_W   = 60;
@@ -91,33 +103,22 @@ public:
 
     void open(uint8_t patIdx);
     void draw();
-    // Returns true when the page hands control back: BACK was tapped, or
-    // IMPORT was tapped (then importRequested() is true and the page stays
-    // open underneath the import overlay).
+    // Returns true when the page hands control back: BACK was tapped, or the
+    // drum machine's SOUND button (then organRequested() is true).
     bool poll();
 
+    // The block being edited — BLOCK -/+ in the header moves it.
     uint8_t patIdx() const { return _patIdx; }
 
-    // Checked by the caller when poll() returns true: true means the user
-    // tapped IMPORT, so open the drum-track-import overlay (drum-editor
-    // mode) instead of closing this page.  Drained by clearImportRequest().
-    bool importRequested() const { return _importRequested; }
-    void clearImportRequest()    { _importRequested = false; }
-
-    // Re-sync touch tracking after another page (e.g. drum-track-import
-    // overlay) handed control back.  Without this, a stale _wasDown from
-    // before the overlay could trigger a phantom falling-edge tap.
-    void resumeTouch() { _wasDown = _touch.isTouched; }
-
-    // Import a pre-parsed drum-pattern block + GS kit into this pattern's
-    // ch10 columns.  Clears existing ch10 notes on this pattern first, then
-    // writes the imported hits using the editor's same-drum-first allocation
-    // rules.  Sends its own patches: the touched columns are collected in
-    // _resyncMask and resynced row-by-row before it returns, so the caller
-    // only has to clearResync() afterwards.
-    void importBlock(const DrumPatternFile& file, int blockIdx, int kitIdx);
-
-    void     clearResync()      { _resyncMask = 0; }
+    // Checked by the caller when poll() returns true: the user tapped the
+    // drum machine's SOUND button, so open the organ page.  The loop keeps
+    // playing; call reenter() when the organ page hands back.
+    bool organRequested() const { return _organRequested; }
+    void clearOrganRequest()    { _organRequested = false; }
+    // Back from the organ page: the sound may have changed (lanes follow
+    // isDrumColumn), so re-derive the grid and redraw.  The loop and its
+    // playhead carry on.
+    void reenter();
 
 private:
     EPD_PainterAdafruit& _d;
@@ -126,8 +127,7 @@ private:
 
     uint8_t  _patIdx;
     bool     _wasDown;
-    bool     _importRequested;
-    uint32_t _resyncMask;
+    bool     _organRequested = false;
 
     // Derived lane list — tracker note values, sorted ascending.
     uint8_t _laneNotes[DEP_MAX_LANES];
@@ -146,11 +146,11 @@ private:
     // Cached cell state for current page: _cellOn[lane][step]
     bool _cellOn[DEP_MAX_LANES][32];
 
-    // Audition state
+    // Server preview loop state
     bool     _audPlaying;
-    uint8_t  _audStep;       // global row index 0..pat.length-1
-    uint32_t _audNextMs;
-    uint16_t _audStepMs;
+    uint8_t  _audStep;       // playhead row drawn, 0..pat.length-1
+    uint16_t _audStepMs;     // ms per 16th at _tempo — sent to the server
+    uint32_t _audLinkGen;    // link the loop was started on; a new one has lost it
     uint16_t _tempo;         // BPM 30..300
 
     // GM-drum picker overlay state
@@ -203,7 +203,9 @@ private:
     bool hitPlay    (int sx, int sy) const;
     bool hitBpmMinus(int sx, int sy) const;
     bool hitBpmPlus (int sx, int sy) const;
-    bool hitImport  (int sx, int sy) const;
+    bool hitBlockMinus(int sx, int sy) const;
+    bool hitBlockPlus (int sx, int sy) const;
+    bool hitSound   (int sx, int sy) const;   // the drum machine's SOUND button
 
     void rawToScreen(int rx, int ry, int& sx, int& sy) const;
 
@@ -228,11 +230,13 @@ private:
     void pickerAuditionTick();
     void pickerInertiaTick();
 
-    // ── Audition ──────────────────────────────────────────────────────────────
+    // ── Server preview loop ───────────────────────────────────────────────────
     void auditionStart();
-    void auditionStop();
-    void auditionTick();
+    void auditionStop(bool tellServer = true);   // false: the server has stopped already
+    void auditionTick();                         // follow the server's playhead
     void recomputeStepMs();
+    void retimeLoop();                           // BPM changed: tell a playing loop
+    void changeBlock(int delta);                 // BLOCK -/+: a playing loop follows
 };
 
 // GM drum-kit label lookup (defined in DrumEditorPage.cpp).

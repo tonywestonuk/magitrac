@@ -15,7 +15,10 @@
 #include "test_mocks/Arduino.h"
 #include "drum808.cpp"
 
-static const float FS = 32000.0f;
+#ifndef TEST_FS
+#define TEST_FS 32000.0f   // -DTEST_FS=44100 to run at 44.1 kHz
+#endif
+static const float FS = TEST_FS;
 static const int   BLK = 128;
 static int sPass = 0, sFail = 0;
 static void check(bool ok, const char* what) {
@@ -103,7 +106,7 @@ static const char* NAMES[DR_COUNT] = {
 int main(int argc, char** argv) {
     const char* dir = (argc > 1) ? argv[1] : nullptr;
     const int def[5] = { 4, 4, 4, 4, 4 };
-    static float buf[(int)(2.0f * 32000)];
+    static float buf[(int)(2.0f * 44100)];
     const int N = (int)(2.0f * FS);
 
     printf("DrumVoice %zu bytes (must fit ProcVoiceState, 64)\n", sizeof(DrumVoice));
@@ -171,7 +174,7 @@ int main(int argc, char** argv) {
     {
         auto with = [](int k, int v, int* out) { for (int i = 0; i < ORGAN_DRUM_PARAMS; i++) out[i] = 4; out[k] = v; };
         int x[ORGAN_DRUM_PARAMS], y[ORGAN_DRUM_PARAMS];
-        static float b2[(int)(2.0f * 32000)];
+        static float b2[(int)(2.0f * 44100)];
         with(0, 4, x);
         Hit h4 = renderOne(DR_SD, 100, x, buf, N, ORGAN_DRUM_PARAMS);
         Hit h5 = renderOne(DR_SD, 100, def, b2, N);
@@ -212,6 +215,12 @@ int main(int argc, char** argv) {
             with(k, v, x);
             if (inst == DR_SD) x[2] = 0;    // no snappy: just the two tones
             renderOne(inst, 100, x, buf, N, ORGAN_DRUM_PARAMS);
+            if (inst == DR_LT || inst == DR_MT || inst == DR_HT) {
+                // The toms carry pink noise (its filter is io-808's, made for
+                // 44.1 kHz): count the tone's crossings, not the noise's.
+                float k = 1.0f - expf(-2.0f * 3.14159265f * 400.0f / FS), y1 = 0, y2 = 0;
+                for (int i = 0; i < N; i++) { y1 += k * (buf[i] - y1); y2 += k * (y1 - y2); buf[i] = y2; }
+            }
             return zcHz(buf, (int)(a * FS), (int)(b * FS));
         };
         float lo = hz(DR_HC, DRUM808_HIGH_TUNE, 0, 0.005f, 0.08f), hi = hz(DR_HC, DRUM808_HIGH_TUNE, 8, 0.005f, 0.08f);
@@ -280,7 +289,7 @@ int main(int argc, char** argv) {
         const int steps = 32;
         const int stepN = (int)(FS * 60.0f / 120.0f / 4.0f);
         const int total = steps * stepN;
-        static float beat[32 * 4000 + BLK];
+        static float beat[32 * 5513 + BLK];   // room for 44.1 kHz
         memset(beat, 0, sizeof(beat));
         //                         1 . . . 2 . . . 3 . . . 4 . . .
         const char* rows[] = {
@@ -322,7 +331,10 @@ int main(int argc, char** argv) {
             if (live > maxLive) maxLive = live;
             drumPrepare(d, def, mask, BLK);
             for (int i = 0; i < V; i++) drumRender(vs[i], d, beat + at, BLK);
-            drumBus(beat + at, BLK);
+            static float other[BLK];
+            static DrumBusState bus;
+            memcpy(other, beat + at, sizeof(other));
+            drumBus(beat + at, other, BLK, bus, FS);
             us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
         }
         bool fin = true; float pk = 0;
