@@ -31,6 +31,27 @@ your timing.
 
 Client and server pair over a dedicated softAP network; the client is the editor/remote, the server is the brain that drives synths, samples and lights in time.
 
+## FM-1 synth firmware
+
+The M-VAVE FM-1 on the server's MIDI out runs a patched build of
+[SPAMPY](https://github.com/Spampy-Droid/SPAMPY-0.0-r949), kept in its own
+repository: **[tonywestonuk/spampy-magitrac](https://github.com/tonywestonuk/spampy-magitrac)**
+(branch `magitrac`). The patches:
+
+- **Bank select:** CC0 + CC32 select a bank, and Program Change loads sound
+  bank×128 + program, so all 183 factory sounds can be reached. Magitrac sends
+  the bank as CC32 before each Program Change.
+- **Stable program numbers:** factory sounds come first and user presets after,
+  so saving a preset doesn't renumber the sounds.
+- **MIDI setup SysEx** `F0 7D 4D 47 01 CH1 CH2 CH3 CH4 CH5 OTHER IN F7`, read on
+  the TRS jack and on USB. The server sends `11 12 13 14 10 OFF NOTES` at
+  power-on and on every song load/NEW (`seqSendFm1Setup` in `midi_player.cpp`).
+- A battery percentage in the screen's header.
+
+Build it on macOS with Docker or Colima running:
+`SPAMPY_PRODUCT=FM-1_9NN sh ./build.sh --release 1.2-bank`. Every install needs
+a new `9NN` identity. Install over USB with `tools/fm1_install.py`.
+
 ## Building
 
 Sketches build from the Arduino IDE with the ESP32 board package. `magitrac_lib` must be available as a library (symlink or copy into your Arduino libraries folder). See [Getting Started](docs/getting-started.md) for the full library list and board settings.
