@@ -15,7 +15,8 @@ static const float PI_F = 3.14159265f;
 // 35..82.  The CR-78 has no toms, clap or open hat: the toms play the conga
 // and bongos (low, mid, high), the open hat its cymbal, and the clap nothing.
 // The hi congas play the low bongo; triangles and the ride bell the metallic
-// beat; wood blocks the claves.
+// beat; wood blocks the claves — the low one a fifth down, so the pair is two
+// pitches.
 static const int8_t GM_MAP[82 - 35 + 1] = {
     CR_BD, CR_BD, CR_RS, CR_SD, -1,    CR_SD, CR_LC, CR_HH,   // 35 kick 2 .. 42 closed hat
     CR_LC, CR_HH, CR_LB, CR_CY, CR_LB, CR_HB, CR_CY, CR_HB,   // 43 .. 50 high tom
@@ -145,6 +146,7 @@ static const float SD_SNAP_LEVEL = 16.5f, SD_SHELL_DUCK = 0.2475f;   // at the f
 
 // The fixed-frequency voices: tank (0 = none), its Q or decay, output high-pass.
 static const float RS_F0 = 1480.0f, RS_DECAY = 0.005f, CL_F0 = 2630.0f, CL_DECAY = 0.018f;
+static const float WOOD_LO_F0 = CL_F0 * 2.0f / 3.0f;   // GM 77, low wood block (~1753 Hz)
 static const float CY_TANK = 9098.0f;   // L3 45 mH ∥ C521 .0068
 static const float GU_TANK = 6126.0f;   // L4 45 mH ∥ C532 .015
 static const float TB_TANK = 3503.0f;   // L5 (CW-78's solved 62.7 mH) ∥ C538 .033
@@ -164,6 +166,7 @@ void cr78Init(Cr78Shared& d, float fs, float* work) {
     d.hpA[CR_LC] = d.hpA[CR_LB] = d.hpA[CR_HB] = d.hpA[CR_BD];
     d.tank[CR_RS] = svfCoef(RS_F0, qForRing(RS_F0, RS_DECAY), fs);
     d.tank[CR_CL] = svfCoef(CL_F0, qForRing(CL_F0, CL_DECAY), fs);
+    d.woodLo      = svfCoef(WOOD_LO_F0, qForRing(WOOD_LO_F0, CL_DECAY), fs);
     d.tank[CR_CY] = svfCoef(CY_TANK, 1.8f, fs);
     d.tank[CR_GU] = svfCoef(GU_TANK, 9.0f, fs);
     d.tank[CR_TB] = svfCoef(TB_TANK, 2.2f, fs);
@@ -270,6 +273,7 @@ void cr78NoteOn(Cr78Voice& v, int inst, uint8_t note, uint8_t vel, const Cr78Sha
         }
         case CR_RS: case CR_CL:
             gateV = 0.4f + 0.6f * vn;
+            v.lowWood = (inst == CR_CL && note == 77);
             v.dur = (uint32_t)((3.0f * (inst == CR_RS ? RS_DECAY : CL_DECAY) + 0.005f) * d.fs);
             break;
         case CR_CB: case CR_MB: {
@@ -387,7 +391,7 @@ bool cr78Render(Cr78Voice& v, const Cr78Shared& d, float* out, int n) {
         break;
     }
     case CR_RS: case CR_CL: {   // a coil and a capacitor, struck: nothing else
-        const Cr78Svf& co = d.tank[v.inst];
+        const Cr78Svf& co = v.lowWood ? d.woodLo : d.tank[v.inst];
         float fy = s[0];
         for (int i = 0; i < n; i++, t++) {
             float st = strikeStep(t, fy, d) * 6.0f;

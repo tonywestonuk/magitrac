@@ -8,7 +8,8 @@
 // (GPL-3.0; Magitrac is GPL-3.0 too).  Changed: rewritten for the ESP32 organ
 // engine — float, a block per voice, the shared parts worked out once per
 // block — and cut down to the voices alone (no sequencer, drive stages, sends
-// or compressor), with five sliders and the GM map.  The circuit models, the
+// or compressor), with five sliders and the GM map (whose low wood block is
+// the claves' tank a fifth down — the CR-78 has one).  The circuit models, the
 // component values and the factory figures are CW-78's, which took them from
 // Roland's 1979 service notes (the factory alignment table on page 30).
 //
@@ -20,7 +21,7 @@
 //   snare                  the same loop at 340 Hz + noise through its own
 //       27 ms capacitor (SNAPPY balances the two)
 //   rim shot, claves       a 700 mH coil and capacitor, struck and left to
-//       ring (1480 Hz 5 ms, 2630 Hz 18 ms)
+//       ring (1480 Hz 5 ms, 2630 Hz 18 ms; the low wood block 1753 Hz 18 ms)
 //   hi-hat, cymbal, maracas   the one shared noise source through a capacitor
 //       envelope each (60 / 350 / 20 ms); the cymbal through a 9098 Hz tank
 //   cowbell (800 + 555 Hz squares, band-passed), metallic beat (three free-
@@ -46,7 +47,8 @@ enum : uint8_t {
 // Must fit in ProcVoiceState: drawbar_organ.cpp overlays them.
 struct Cr78Voice {
     uint8_t  inst;      // CR_*, CR_DONE once it has played out
-    uint8_t  pad[3];
+    uint8_t  lowWood;   // CR_CL struck as the low wood block (its own, lower tank)
+    uint8_t  pad[2];
     uint32_t t;         // samples since the hit
     uint32_t dur;       // samples until it has died away
     float    gain;      // the drum's mix level × the velocity's gain part
@@ -61,6 +63,7 @@ struct Cr78Shared {
     uint32_t pulseN;                 // samples in the 1 ms trigger pulse
     float hpA[CR_COUNT];             // each drum's output high-pass (one-pole)
     Cr78Svf tank[CR_COUNT];          // fixed resonators (RS CL CY GU TB)
+    Cr78Svf woodLo;                  // the low wood block's: the claves' a fifth down
     Cr78Svf cowBand;
     float cowPh[2], cowInc[2], mbPh[3], mbInc[3];
     float zCow[2];
@@ -85,7 +88,8 @@ void cr78Init(Cr78Shared& d, float fs, float* work);
 // which drums are sounding (bit = CR_*).
 void cr78Prepare(Cr78Shared& d, const int* settings, uint32_t instMask, int n, int count = 5);
 
-// `note` picks between the guiro's short and long scrapes.
+// `note` picks between the guiro's short and long scrapes, and between the
+// claves / high wood block and the low wood block.
 void cr78NoteOn(Cr78Voice& v, int inst, uint8_t note, uint8_t vel, const Cr78Shared& d);
 
 // ADDS n samples (n <= CR78_BLOCK_MAX) into out[].  false once played out.

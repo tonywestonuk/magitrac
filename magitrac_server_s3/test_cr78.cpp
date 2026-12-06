@@ -195,6 +195,15 @@ int main(int argc, char** argv) {
         f = zcFreq(buf, 0.0015f, 0.015f); dec = decayTo10(buf, N, h);
         printf("     claves %.0f Hz, decay %.1f ms\n", f, dec * 1000);
         check(f > 2500 && f < 2760 && dec > 0.011f && dec < 0.026f, "claves 2630 Hz, ~18 ms");
+        // The wood blocks: the high one is the claves, the low one a fifth down.
+        Hit hw = renderOne(CR_CL, 77, 127, s4, buf2, N);
+        float fw = zcFreq(buf2, 0.0015f, 0.015f), dw = decayTo10(buf2, N, hw);
+        float lvlDb = 20.0f * log10f(hw.peak / h.peak);
+        printf("     low wood block %.0f Hz, decay %.1f ms, %+.1f dB against the claves\n",
+               fw, dw * 1000, lvlDb);
+        check(cr78InstForNote(76) == CR_CL && cr78InstForNote(77) == CR_CL &&
+              fw > 1650 && fw < 1860 && dw > 0.011f && dw < 0.026f && fabsf(lvlDb) < 2.0f,
+              "low wood block ~1753 Hz (a fifth under the high one), ~18 ms, as loud");
 
         h = renderOne(CR_HH, 42, 127, s4, buf, N);
         dec = decayTo10(buf, N, h);
