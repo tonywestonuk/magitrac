@@ -29,6 +29,7 @@ SongPage::SongPage(EPD_PainterAdafruit& display, GT911_Lite& touch, Song& song)
     , _dialog(display, touch)
     , _guard(display, touch, song, &SongPage::guardBackdrop, this)
     , _browser(display, touch)
+    , _versions(display, touch)
     , _state(State::NOT_CONNECTED)
     , _wasDown(false)
     , _srvPage(0)
@@ -84,6 +85,10 @@ void SongPage::draw() {
             _browser.draw();
             _dialog.draw();
             break;
+        case State::VERSIONS:
+            _browser.draw();
+            _versions.draw();
+            break;
         case State::NOT_CONNECTED: {
             drawHeader("SONGS", 50);
             _d.setTextSize(3);
@@ -138,6 +143,44 @@ SongPageResult SongPage::poll() {
         return SongPageResult::NONE;
     }
 
+    // ── VERSIONS — a held song's saved versions; tap one to load it ──────────
+    if (_state == State::VERSIONS) {
+        if (gServerPairing.songVersionsPending()) {
+            const MsgSongVersions& m = gServerPairing.songVersions();
+            if (!_versionsAnswered && strcasecmp(m.name, _versions.name()) == 0) {
+                _versionsAnswered = true;
+                _versions.setVersions(m);
+            }
+            gServerPairing.clearSongVersions();
+        } else if (!_versionsAnswered && !_versionsWaitShown) {
+            // A late answer still fills the list in.
+            if (!gServerPairing.isPaired()) {
+                _versionsWaitShown = true;
+                _versions.setStatus("Not connected");
+            } else if (millis() - _versionsAskMs > 5000) {
+                _versionsWaitShown = true;
+                _versions.setStatus("No answer yet...");
+            }
+        }
+        VersionPopup::Result v = _versions.poll();
+        if (v == VersionPopup::Result::NONE) return SongPageResult::NONE;
+        _state = State::SERVER_BROWSE;
+        if (v == VersionPopup::Result::PICKED) {
+            if (!songIsDirty()) {
+                startServerLoad(_versionsIdx, _versions.picked());
+                return SongPageResult::NONE;
+            }
+            _pendingLoadAbsIdx  = _versionsIdx;
+            _pendingLoadVersion = _versions.picked();
+            _after = After::LOAD;
+            _state = State::GUARD;
+            _guard.askSaveChanges();
+            return SongPageResult::NONE;
+        }
+        showBrowser();
+        return SongPageResult::NONE;
+    }
+
     // ── GUARD — a save prompt (save changes? / name / replace / saving) ──────
     // When it ends, carry on with what was waiting on it: a NEW or a load goes
     // ahead once the edits are saved or let go, never after a failed save.
@@ -151,7 +194,10 @@ SongPageResult SongPage::poll() {
         if (g == SaveGuard::Result::SAVED || g == SaveGuard::Result::DISCARDED) {
             _browser.setTitle("SERVER");
             if (a == After::NEW) return newSongOrBanner();
-            if (a == After::LOAD) { startServerLoad(_pendingLoadAbsIdx); return SongPageResult::NONE; }
+            if (a == After::LOAD) {
+                startServerLoad(_pendingLoadAbsIdx, _pendingLoadVersion);
+                return SongPageResult::NONE;
+            }
             if (g == SaveGuard::Result::SAVED) restartServerList("Loading...");   // a new file shows
         } else if (g == SaveGuard::Result::FAILED) {
             _browser.setTitle(_guard.failText());
@@ -179,7 +225,7 @@ SongPageResult SongPage::poll() {
                 Serial.printf("[SongPage] got '%s' while waiting for '%s' — re-requesting\n",
                               stem, _srvRequestedName);
                 _srvRerequested = true;
-                gServerPairing.requestSongLoadByName(_srvRequestedName);
+                gServerPairing.requestSongLoadByName(_srvRequestedName, _srvRequestedVersion);
                 _srvLoadStartMs = millis();
             } else if (gServerPairing.copySong(&_song)) {
                 _loadedFilename[0] = '\0';
@@ -301,11 +347,28 @@ SongPageResult SongPage::poll() {
         case FileBrowserEvent::ITEM_TAP:
             // Unsaved edits: offer to save them before the tapped song
             // replaces them.
-            if (!songIsDirty()) { startServerLoad(r.index); break; }
-            _pendingLoadAbsIdx = r.index;
+            if (!songIsDirty()) { startServerLoad(r.index, 0); break; }
+            _pendingLoadAbsIdx  = r.index;
+            _pendingLoadVersion = 0;
             _after = After::LOAD;
             _state = State::GUARD;
             _guard.askSaveChanges();
+            break;
+
+        case FileBrowserEvent::ITEM_HOLD:
+            // The song's saved versions, to load an older one.  Opened even
+            // with no link (it says so), so it always takes the hold's lift.
+            _versionsIdx       = r.index;
+            _versionsAnswered  = false;
+            _versionsWaitShown = false;
+            _versionsAskMs     = millis();
+            _versions.open(_browser.itemName(r.index));
+            gServerPairing.requestSongVersions(_browser.itemName(r.index));
+            _state = State::VERSIONS;
+            _d.fillScreen(COL_WHITE);
+            _browser.draw();
+            _versions.draw();
+            _d.paintLater();
             break;
 
         case FileBrowserEvent::ITEM_DELETE:
@@ -353,7 +416,7 @@ void SongPage::restartServerList(const char* status) {
 // Request the server song at absolute list index and show "Receiving song...".
 // Asked for by name where the list entry is known to be whole; otherwise by
 // the flat list index mapped to the server's page/index (same sorted order).
-void SongPage::startServerLoad(int absIdx) {
+void SongPage::startServerLoad(int absIdx, uint16_t version) {
     if (!gServerPairing.isPaired()) {
         // No link: the request would go nowhere and "Receiving song..." would
         // never end.  Keep the list and say why nothing happened.
@@ -365,16 +428,20 @@ void SongPage::startServerLoad(int absIdx) {
     // comes back different (or short) would fetch the wrong song, or none.
     // A list entry carries SL_NAME_LEN - 1 chars of "<name>.mgt", so a name of
     // up to SL_NAME_LEN - 5 chars is known to be whole; a longer one may be
-    // truncated, and only the index can still identify that file.
+    // truncated, and only the index can still identify that file.  (Names are
+    // at most SONG_FILE_NAME_MAX = SL_NAME_LEN - 5, so a version always goes
+    // by name.)
     const char* nm = _browser.itemName(absIdx);
     _srvRequestedName[0] = '\0';
+    _srvRequestedVersion = version;
     if (nm[0] != '\0' && strlen(nm) <= SL_NAME_LEN - 5) {
         // Remembered so a different song landing first is not taken for it.
         strncpy(_srvRequestedName, nm, sizeof(_srvRequestedName) - 1);
         _srvRequestedName[sizeof(_srvRequestedName) - 1] = '\0';
-        gServerPairing.requestSongLoadByName(_srvRequestedName);
+        gServerPairing.requestSongLoadByName(_srvRequestedName, version);
     } else {
-        // By index: no name to check the reply against — accept what comes.
+        // By index (always the latest): no name to check the reply against —
+        // accept what comes.
         gServerPairing.requestSongLoad((uint8_t)(absIdx / SL_PER_PKT),
                                        (uint8_t)(absIdx % SL_PER_PKT));
     }

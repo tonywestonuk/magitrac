@@ -24,7 +24,11 @@ static int orProcY(int i) { return OR_PRESET_Y0 + (i / OR_PROC_COLS) * (OR_PRESE
 
 // Paged effects (top bar slots 1..3).  Add new effects here and they page
 // automatically.
-enum { FX_VIB = 0, FX_LES, FX_DRIVE, FX_VERB, FX_COUNT };
+enum { FX_VIB = 0, FX_LES, FX_DRIVE,
+#if ORGAN_REVERB
+       FX_VERB,
+#endif
+       FX_COUNT };
 static int orFxPages() { return (FX_COUNT + OR_FX_PER_PAGE - 1) / OR_FX_PER_PAGE; }
 
 // Per-type knob column.  Order/meaning must match the server's s_param mapping.
@@ -450,7 +454,9 @@ void OrganPage::drawFxButton(int slot, int id) {
         case FX_VIB:   snprintf(buf, sizeof(buf), "VIB %s",   OR_VC_NAMES[_vibChorus]); on = _vibChorus; break;
         case FX_LES:   snprintf(buf, sizeof(buf), "LES %s",   OR_LES_NAMES[_leslie]);   on = _leslie;    break;
         case FX_DRIVE: snprintf(buf, sizeof(buf), "DRIVE %s", OR_DRV_NAMES[_drive]);    on = _drive;     break;
+#if ORGAN_REVERB
         case FX_VERB:  snprintf(buf, sizeof(buf), "VERB %s",  OR_RVB_NAMES[_reverb]);   on = _reverb;    break;
+#endif
         default:       return;
     }
     uiButton(_d, orFxX(slot), OR_BTN_Y, OR_FX_W, OR_BTN_H, buf,
@@ -465,8 +471,10 @@ void OrganPage::cycleFx(int id) {
                        gServerPairing.sendOrgan(ORGAN_OP_LESLIE,    0, (uint8_t)_leslie);    break;
         case FX_DRIVE: _drive     = (_drive + 1) % OR_DRV_N;
                        gServerPairing.sendOrgan(ORGAN_OP_DRIVE,     0, (uint8_t)_drive);     break;
+#if ORGAN_REVERB
         case FX_VERB:  _reverb    = (_reverb + 1) % OR_RVB_N;
                        gServerPairing.sendOrgan(ORGAN_OP_REVERB,    0, (uint8_t)_reverb);    break;
+#endif
         default:       return;
     }
     applyToSong();

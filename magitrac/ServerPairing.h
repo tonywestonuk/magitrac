@@ -90,8 +90,18 @@ public:
     // ── Server file browse ────────────────────────────────────────────────────
     void requestSongList(uint8_t page = 0);
     void requestSongLoad(uint8_t page, uint8_t index);
-    void requestSongLoadByName(const char* name);   // bare name, no extension
+    // Bare name, no extension.  The server saves each song as versions and
+    // loads the latest, or `version` when it isn't 0 (1 = the first save).
+    void requestSongLoadByName(const char* name, uint16_t version = 0);
     void resetBrowse();
+
+    // ── Song versions (MSG_SONG_VERSIONS from the server) ─────────────────────
+    // Ask which saved versions song `name` has; the answer raises
+    // songVersionsPending().  Read songVersions() while pending, then clear.
+    bool requestSongVersions(const char* name);
+    bool songVersionsPending() const { return _versionsPending; }
+    const MsgSongVersions& songVersions() const { return _versions; }
+    void clearSongVersions() { _versionsPending = false; }
 
     // ── Server file write / delete ────────────────────────────────────────────
     bool sendSongToServer(const char* name, const Song* song);
@@ -164,6 +174,8 @@ public:
     bool takeAiStatus(MsgAiStatus& out);
     // The server's settings for the organ sound just selected (OrganPage).
     bool takeOrganSound(MsgOrganSound& out);
+    // Bytes of the song the server changed itself (FM-1 panel: sound, tempo).
+    bool takeSongEdit(MsgSongEdit& out);
     void clearSampleInfo()           { _sampleInfoPending = false; }
     const MsgSampleInfo& sampleInfo() const { return _sampleInfo; }
 
@@ -409,6 +421,12 @@ private:
     volatile bool      _aiStatusPending = false;
     MsgOrganSound      _organSound = {};
     volatile bool      _organSoundPending = false;
+    // The server's song edits waiting for the loop: one per Song region, the
+    // latest winning — it only edits a column's bank + program and the BPM, so
+    // 20 output columns + 1 always fit.
+    static const uint8_t SONG_EDIT_RING = 24;
+    MsgSongEdit        _songEdit[SONG_EDIT_RING] = {};
+    uint8_t            _songEditR = 0, _songEditN = 0;
     MsgSampleInfo _sampleInfo = {};        // last MSG_SAMPLE_INFO received
     volatile bool _sampleInfoPending = false;
     uint8_t*         _specData = nullptr;  // PSRAM, lazily allocated — internal
@@ -450,6 +468,10 @@ private:
     bool          _saveResultIsAutosave = false;
     bool          _saveResultExists     = false;
     char          _saveResultName[SRV_NAME_MAX] = {};
+
+    // Last MSG_SONG_VERSIONS — same fields-then-flag hand-over.
+    volatile bool   _versionsPending = false;
+    MsgSongVersions _versions;
 
     // Instruments receive buffer
     uint8_t* _instBuf         = nullptr;

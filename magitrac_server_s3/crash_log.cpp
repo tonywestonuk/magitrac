@@ -2,6 +2,7 @@
 #include <Arduino.h>
 #include <Preferences.h>
 #include <esp_system.h>
+#include <esp_heap_caps.h>
 #include "esp_core_dump.h"
 
 #define CRASH_MAGIC 0xC0DEBEEFu
@@ -138,7 +139,14 @@ static const char* bootStepStr(uint8_t s) {
 
 void crashSetPhase(uint8_t phase)      { sPhaseMain  = phase; }
 void crashSetAudioPhase(uint8_t phase) { sPhaseAudio = phase; }
-void crashSetBootStep(uint8_t step)    { sBootStep   = step;  }
+void ramLog(const char* where) {
+    Serial.printf("[RAM] %-10s internal free %u, low %u, largest block %u\n", where,
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+}
+
+void crashSetBootStep(uint8_t step)    { sBootStep = step; ramLog(bootStepStr(step)); }
 void crashMarkAlive()                  { sAliveMs    = millis(); }
 
 void crashLogInit() {

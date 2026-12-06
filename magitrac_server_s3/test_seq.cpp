@@ -1357,6 +1357,10 @@ static void test_pan_effect_sends_cc10() {
     txReset();
     sequencerSendPatchesNow();
     sequencerRawAuditionTick();
+    static const uint8_t fm1Setup[] = { 0xF0, 0x7D, 0x4D, 0x47, 0x01, 11, 12, 13, 14, 10, 1, 0, 0xF7 };
+    CHECK(_mockUartTxLen > sizeof(fm1Setup) && memcmp(_mockUartTx, fm1Setup, sizeof(fm1Setup)) == 0 &&
+          _mockUartTx[sizeof(fm1Setup)] >= 0x80,
+                                      "song load sends the FM-1 setup SysEx first, then a fresh status byte");
     int cc10 = 0;
     for (uint8_t ch = 0; ch < 16; ch++) cc10 += txCount((uint8_t)(0xB0 | ch), 10);
     CHECK(cc10 == 0,                  "stop + song load send no CC 10");
@@ -1383,6 +1387,35 @@ static void test_pan_effect_ignored_where_it_does_not_apply() {
 // Organ columns keep their own pan (the drum machines place each hit by it):
 // a PAN row sets it for that column only, a PAN with a note pans that note,
 // it holds until the next PAN, and PLAY puts every column back to centre.
+static bool txHasFm1Setup() {
+    static const uint8_t m[] = { 0xF0, 0x7D, 0x4D, 0x47, 0x01, 11, 12, 13, 14, 10, 1, 0, 0xF7 };
+    for (size_t i = 0; i + sizeof(m) <= _mockUartTxLen; i++)
+        if (memcmp(_mockUartTx + i, m, sizeof(m)) == 0) return true;
+    return false;
+}
+
+static void test_fm1_setup_waits_for_stop() {
+    printf("\ntest_fm1_setup_waits_for_stop\n");
+    buildPlainSong();
+    _mockMs = 0; txReset();
+    sequencerSendFm1SetupNow();
+    sequencerRawAuditionTick();
+    CHECK(txHasFm1Setup(),  "stopped: the FM-1 setup goes out on the next MIDI-task pass");
+    txReset();
+    sequencerRawAuditionTick();
+    CHECK(!txHasFm1Setup(), "and only once");
+    sequencerStart();
+    sequencerTick();
+    txReset();
+    sequencerSendFm1SetupNow();
+    sequencerRawAuditionTick();
+    CHECK(!txHasFm1Setup(), "playing: not sent mid-song");
+    sequencerStop();
+    txReset();
+    sequencerRawAuditionTick();
+    CHECK(txHasFm1Setup(),  "sent once the sequencer stops");
+}
+
 static void test_pan_effect_on_organ_columns() {
     printf("\ntest_pan_effect_on_organ_columns\n");
     Song* song = buildPlainSong();
@@ -2405,6 +2438,7 @@ int main() {
     test_fumble_e_f_g_lands_on_g_block();
     test_pan_effect_sends_cc10();
     test_pan_effect_ignored_where_it_does_not_apply();
+    test_fm1_setup_waits_for_stop();
     test_pan_effect_on_organ_columns();
     test_sample_keys_play_the_sample_not_step_input();
     test_sample_keys_lease_expires();

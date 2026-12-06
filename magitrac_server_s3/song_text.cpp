@@ -158,6 +158,12 @@ bool songToText(const Song* s, TextBuf& out) {
                    (unsigned)(cs.mute ? 1 : 0), (int)cs.sfxTuneCents, nm);
     }
     writeOrgan(s->organ, out);
+    for (int p = 0; p < PERF_PAD_COUNT; p++) {
+        const PerfPadConfig& pad = s->perfPads[p];
+        if (!pad.name[0] && pad.mode == 0) continue;
+        nameOf(nm, sizeof(nm), pad.name, sizeof(pad.name));
+        textPrintf(out, "PAD %d name=\"%s\" mode=%s\n", p, nm, pad.mode ? "QUEUED" : "IMMEDIATE");
+    }
     int np = s->numPatterns;
     if (np < 1) np = 1;
     if (np > MAX_PATTERNS) np = MAX_PATTERNS;
@@ -364,6 +370,7 @@ bool songFromText(const char* text, size_t len, const Song* base, Song* dst,
     }
     memset(dst->columns, 0, sizeof(dst->columns));
     for (int c = 0; c < MAX_COLUMNS; c++) dst->columns[c].volume = 100;
+    memset(dst->perfPads, 0, sizeof(dst->perfPads));   // a new song mustn't wear the old one's pad names
 
     bool declared[MAX_PATTERNS] = {};
     bool inSong = false, ended = false;
@@ -581,6 +588,26 @@ bool songFromText(const char* text, size_t len, const Song* base, Song* dst,
                                    : !strcasecmp(b, "CUSTOM") ? TransposeAction::CUSTOM
                                                               : TransposeAction::KEEP;
             if (kvInt(L, "by", -24, 24, v)) en.transposeValue = (int8_t)v;
+            continue;
+        }
+
+        if (!strcmp(kw, "PAD")) {
+            long p;
+            if (L.n < 2 || !toInt(L.tok[1], 0, PERF_PAD_COUNT - 1, p)) {
+                fail(r, lineNo, "bad pad"); r.skipped++; continue;
+            }
+            PerfPadConfig& pad = dst->perfPads[p];
+            if (kv(L, 2, "mode", b, sizeof(b))) {
+                if      (!strcasecmp(b, "QUEUED"))    pad.mode = 1;
+                else if (!strcasecmp(b, "IMMEDIATE")) pad.mode = 0;
+                else { fail(r, lineNo, "bad pad mode"); r.skipped++; continue; }
+            }
+            if (kv(L, 2, "name", b, sizeof(b))) {
+                size_t j = 0;   // the e-paper font is ASCII
+                for (const char* q = b; *q && j + 1 < sizeof(pad.name); q++)
+                    if (*q >= 0x20 && *q < 0x7F) pad.name[j++] = *q;
+                pad.name[j] = '\0';
+            }
             continue;
         }
 

@@ -97,6 +97,10 @@ public:
     bool poll();        // returns true when HOME tapped (close)
 
     bool patchPending() const { return _patchPending; }
+
+    // The edited column's bank / program changed underneath (FM-1 panel):
+    // repaint them, unless an overlay is covering the fields.
+    void refreshProgram();
     void clearPatch()         { _patchPending = false; }
 
     // Other columns whose bank + program were just changed to follow the

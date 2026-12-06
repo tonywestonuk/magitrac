@@ -99,6 +99,8 @@ enum MagiMsgType : uint8_t {
     MSG_SONG_LIST_REQ  = 0x20,
     MSG_SONG_LIST_RESP = 0x21,
     MSG_SONG_LOAD_REQ  = 0x22,
+    MSG_SONG_VERSIONS_REQ = 0x23,  // client → server: list one song's saved versions
+    MSG_SONG_VERSIONS     = 0x24,  // server → client: that list
     MSG_SONG_DELETE    = 0x26,  // client → server: delete file by name
     MSG_SONG_LOAD_NAME = 0x28,  // client → server: request song by bare name (no .mgt)
     MSG_SET_NO_SONG    = 0x29,  // client → server: set server to OFF / No Song
@@ -274,6 +276,10 @@ enum MagiMsgType : uint8_t {
     // MSG_SAVE_ACTIVE and to a NAMED full-song save (MSG_SAVE_SONG_HEADER with
     // a non-empty name).  See MsgSaveResult.
     MSG_SAVE_RESULT         = 0x67,
+
+    // Server → client: the server changed its copy of the song itself (the
+    // FM-1's panel, over its USB-C link).  See MsgSongEdit.
+    MSG_SONG_EDIT           = 0x68,
 };
 
 #pragma pack(push, 1)
@@ -595,10 +601,36 @@ struct MsgSongLoadReq {
 // Server appends ".mgt" to build the SD path.  Used by the setlist feature
 // where the client stores a bare song name rather than a positional ref.
 // Migrated to MagiLink — {id, length, name}.
+// A save never writes over a song: each writes its next version (Song.mgt,
+// Song.2.mgt, ...), and a load takes the latest unless `version` names one.
 struct MsgSongLoadNameReq {
     uint8_t  id     = MSG_SONG_LOAD_NAME;
     uint16_t length = sizeof(MsgSongLoadNameReq);
     char     name[SL_NAME_LEN];   // null-terminated, no extension
+    uint16_t version = 0;         // 0 = the latest; else that version (1 = Song.mgt)
+};
+
+// Client → Server: which versions of song `name` are on the card?
+struct MsgSongVersionsReq {
+    uint8_t  id     = MSG_SONG_VERSIONS_REQ;
+    uint16_t length = sizeof(MsgSongVersionsReq);
+    char     name[SL_NAME_LEN];   // no extension
+};
+
+// Server → Client: the answer, newest first.  A song with more than SV_MAX
+// versions lists its newest SV_MAX; `total` says how many there are.
+#define SV_MAX 48
+struct SongVersionInfo {
+    uint16_t version;   // 1 = Song.mgt, 2 = Song.2.mgt, ...
+    uint16_t notes;     // notes in that version
+};
+struct MsgSongVersions {
+    uint8_t  id     = MSG_SONG_VERSIONS;
+    uint16_t length = sizeof(MsgSongVersions);
+    char     name[SL_NAME_LEN];   // as asked
+    uint16_t total;               // versions on the card (0 = none: no such song)
+    uint8_t  count;               // entries in v[]
+    SongVersionInfo v[SV_MAX];
 };
 
 // Max destination filename for song save (no extension).
@@ -1218,6 +1250,20 @@ struct MsgSaveResult {
     uint8_t  exists;       // ok=0 because another song has the name (replace was 0)
 };
 // 1 + 2 + 1 + 1 + 24 + 1 = 30 bytes
+
+// ── Song edit (server → client) ───────────────────────────────────────────
+// MsgSetSongData the other way: bytes the server has already written into its
+// copy of the song (unsaved) — a sound or the tempo picked on the FM-1's panel.
+// The client writes them into its own and marks the song unsaved.
+static const uint8_t SONG_EDIT_MAX = 8;
+struct MsgSongEdit {
+    uint8_t  id     = MSG_SONG_EDIT;
+    uint16_t length = sizeof(MsgSongEdit);
+    uint16_t offset;       // into Song
+    uint8_t  dataLen;      // 1..SONG_EDIT_MAX
+    uint8_t  data[SONG_EDIT_MAX];
+};
+// 1 + 2 + 2 + 1 + 8 = 14 bytes
 
 // ── New song (client → server) ────────────────────────────────────────────
 // Asks the server to call initSong() on srvActiveBuf so its in-memory

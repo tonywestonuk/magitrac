@@ -26,6 +26,14 @@
 // ── Compact format: write (v21) ─────────────────────────────────────────────
 // Layout: header + patterns + Song::columns + tail + noteCount + notes.
 
+// Notes in a compact song file of `size` bytes, from the layout alone.
+static inline uint32_t songCompactNoteCount(uint32_t size) {
+    const uint32_t fixed = sizeof(SongFileHeader) + sizeof(((Song*)0)->patterns) +
+                           sizeof(((Song*)0)->columns) +
+                           (sizeof(Song) - offsetof(Song, numPatterns)) + sizeof(uint16_t);
+    return size > fixed ? (size - fixed) / sizeof(SerializedNote) : 0;
+}
+
 static inline bool songWriteCompact(File& f, const Song* song) {
     // 1. Header
     SongFileHeader hdr;

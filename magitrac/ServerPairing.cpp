@@ -111,6 +111,7 @@ void ServerPairing::begin() {
     gMagiLink.registerCallback(MSG_SONG_LOAD_FAILED, songCb, this);
     gMagiLink.registerCallback(MSG_SONG_LIST_RESP,   songCb, this);
     gMagiLink.registerCallback(MSG_SAVE_RESULT,      songCb, this);
+    gMagiLink.registerCallback(MSG_SONG_VERSIONS,    songCb, this);
 
     // MagiLink: server → client play/stop notification.  Same id as the
     // outbound request controls — receivers know by direction.  Updates
@@ -212,6 +213,28 @@ void ServerPairing::begin() {
             memcpy(&sp->_organSound, msg, sizeof(MsgOrganSound));
             sp->_organSoundPending = true;
             portEXIT_CRITICAL(&sRecStatusMux);
+        }, this);
+
+    gMagiLink.registerCallback(MSG_SONG_EDIT,
+        [](const uint8_t* msg, size_t len, void* ctx) {
+            ServerPairing* sp = static_cast<ServerPairing*>(ctx);
+            if (len < sizeof(MsgSongEdit)) return;
+            const MsgSongEdit* e = reinterpret_cast<const MsgSongEdit*>(msg);
+            bool full = false;
+            portENTER_CRITICAL(&sRecStatusMux);
+            uint8_t i = 0;
+            for (; i < sp->_songEditN; i++) {          // that region already waiting: the latest wins
+                MsgSongEdit& w = sp->_songEdit[(sp->_songEditR + i) % SONG_EDIT_RING];
+                if (w.offset == e->offset && w.dataLen == e->dataLen) { w = *e; break; }
+            }
+            if (i == sp->_songEditN) {
+                if (sp->_songEditN < SONG_EDIT_RING)
+                    sp->_songEdit[(sp->_songEditR + sp->_songEditN++) % SONG_EDIT_RING] = *e;
+                else
+                    full = true;
+            }
+            portEXIT_CRITICAL(&sRecStatusMux);
+            if (full) Serial.printf("[SP] song edit dropped (offset %u): ring full\n", (unsigned)e->offset);
         }, this);
 
     // MagiLink: generic file list + load.  Load is a 3-part stream (HEADER,
@@ -686,6 +709,19 @@ bool ServerPairing::sendAiRequest(uint8_t op, const char* prompt) {
     return _sendLocked(&msg, sizeof(msg));
 }
 
+bool ServerPairing::takeSongEdit(MsgSongEdit& out) {
+    bool got = false;
+    portENTER_CRITICAL(&sRecStatusMux);
+    if (_songEditN) {
+        out = _songEdit[_songEditR];
+        _songEditR = (_songEditR + 1) % SONG_EDIT_RING;
+        _songEditN--;
+        got = true;
+    }
+    portEXIT_CRITICAL(&sRecStatusMux);
+    return got;
+}
+
 bool ServerPairing::takeOrganSound(MsgOrganSound& out) {
     bool got = false;
     portENTER_CRITICAL(&sRecStatusMux);
@@ -915,6 +951,15 @@ bool ServerPairing::sendFileSave(uint8_t kind, const char* name,
     return ok;
 }
 
+bool ServerPairing::requestSongVersions(const char* name) {
+    if (_pairState != PairClientState::SUCCESS) return false;
+    _versionsPending = false;              // a stale answer isn't this one's
+    MsgSongVersionsReq req;
+    memset(req.name, 0, sizeof(req.name));
+    if (name) strncpy(req.name, name, sizeof(req.name) - 1);
+    return _sendLocked(&req, sizeof(req));
+}
+
 bool ServerPairing::deleteSongOnServer(const char* name) {
     if (_pairState != PairClientState::SUCCESS) return false;
     MsgSongDelete msg;
@@ -1016,11 +1061,12 @@ void ServerPairing::requestSongLoad(uint8_t page, uint8_t index) {
     gMagiLink.releaseMutex();
 }
 
-void ServerPairing::requestSongLoadByName(const char* name) {
+void ServerPairing::requestSongLoadByName(const char* name, uint16_t version) {
     if (_pairState != PairClientState::SUCCESS) return;
     MsgSongLoadNameReq req;
     memset(req.name, 0, sizeof(req.name));
     if (name) strncpy(req.name, name, sizeof(req.name) - 1);
+    req.version = version;
     gMagiLink.acquireMutex();
     _songBufLen      = 0;
     _loadFailPending = false;
@@ -1361,6 +1407,11 @@ void ServerPairing::_onMagiLinkSongMessage(const uint8_t* msg, size_t len) {
             memcpy(_pushIncomingFile, h->name, sizeof(_pushIncomingFile));
             _pushIncomingFile[sizeof(_pushIncomingFile) - 1] = '\0';
             _pushIncomingDirty = (h->dirty != 0);
+            // The server's song edits from before this: the old song's, or in
+            // this one already (it streams it whole, nothing in between).
+            portENTER_CRITICAL(&sRecStatusMux);
+            _songEditN = 0;
+            portEXIT_CRITICAL(&sRecStatusMux);
             _setBrowseState(BrowseState::WAITING_SONG);
             Serial.printf("[SP] song push start: %u bytes, file '%s'\n",
                           (unsigned)_songRecvExpected, _pushIncomingFile);
@@ -1424,6 +1475,14 @@ void ServerPairing::_onMagiLinkSongMessage(const uint8_t* msg, size_t len) {
             gMagiLink.send(&req, sizeof(req));
             break;
         }
+
+        case MSG_SONG_VERSIONS:
+            if (len < sizeof(MsgSongVersions)) return;
+            memcpy(&_versions, msg, sizeof(_versions));   // fields first, flag last
+            _versions.name[sizeof(_versions.name) - 1] = '\0';
+            if (_versions.count > SV_MAX) _versions.count = SV_MAX;
+            _versionsPending = true;
+            break;
 
         case MSG_SAVE_RESULT: {
             // Fields first, flag last — the UI task reads them once it sees

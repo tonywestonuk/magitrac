@@ -51,7 +51,13 @@ enum CrashBootStep : uint8_t {
 void crashLogInit();
 
 // Boot-step breadcrumb setter — one byte to RTC RAM, call before each init.
+// Also prints the internal RAM as that step starts (ramLog).
 void crashSetBootStep(uint8_t step);
+
+// "[RAM] where: internal free / lowest since boot / largest block" on Serial.
+// Internal RAM is the radios' budget; this finds where its low point comes
+// from (boot steps, client connect, song in/out, and loop() on each new low).
+void ramLog(const char* where);
 
 // Breadcrumbs — set the current phase so a fault leaves a trail.  Cheap
 // (one byte to RTC RAM); safe to call from any task/core.

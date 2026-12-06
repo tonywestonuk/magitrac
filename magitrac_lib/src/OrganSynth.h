@@ -3,6 +3,12 @@
 #include <string.h>
 #include "TrackerData.h"
 
+// The organ's reverb (VERB OFF / ROOM / HALL) is compiled out: at 44.1 kHz its
+// delay lines took 45 KB of internal RAM, and it was hardly ever on.  1 brings
+// back both the server's effect and the organ page's VERB button.  Songs keep
+// their VERB setting either way (OrganPatch.reverb).
+#define ORGAN_REVERB 0
+
 // ── Organ voice numbers (OrganPatch.voice) ───────────────────────────────────
 // 0..3 = DRAWBAR, TONEWHEEL, CLAUDE, NEBULA.  4.. = the PROC sounds, in the
 // server's PROC_SOUNDS order: REED, CHOIR, VOCODER, SYNTH, 808, CR78.  7 is skipped:

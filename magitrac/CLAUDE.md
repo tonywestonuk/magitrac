@@ -179,7 +179,10 @@ tracker and Block Settings go through `PageManager`).
   channel and note range, performer slot enables (`performerMask`), which
   MIDI channels follow performer transpose, MIDI-clock out.
 - **SongPage** — the server's song list: load, NEW, SAVE, SAVE AS, swipe a
-  row left to delete.  Files work like a PC application's: the song has an
+  row left to delete, hold a row (1 s, `FileBrowserEvent::ITEM_HOLD`) for
+  the song's saved versions in a **VersionPopup** (the server never saves
+  over a song — each save adds `Song.N.mgt`; `MSG_SONG_VERSIONS_REQ` asks,
+  the load request's `version` picks one, an older one arrives unsaved).  Files work like a PC application's: the song has an
   opened file (`songOpenedFile()` in `SongDoc`, the file loaded or last
   saved as) and an unsaved flag (`songIsDirty()`, set by every edit, cleared
   only by a real save or a load — autosave drafts don't clear it; the

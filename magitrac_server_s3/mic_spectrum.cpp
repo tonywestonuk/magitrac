@@ -8,6 +8,7 @@
 
 #include "mic_spectrum.h"
 #include "audio_codec.h"
+#include "drawbar_organ.h"         // organMicInUse
 #include <Arduino.h>
 #include <math.h>
 #include <string.h>
@@ -128,7 +129,7 @@ int32_t  micRecPeakTake() {
     return p;
 }
 
-static float gain[PP_AUDIO_BANDS];   // per-band AGC; seeded to 60 in spectrumInit()
+static float gain[PP_AUDIO_BANDS_ALL];   // per-band AGC; seeded to 60 in spectrumInit()
 
 // ── Chord path ────────────────────────────────────────────────────────────
 // A second, larger FFT (4096-pt ≈ 7.8 Hz/bin at 32 kHz, 10.8 at 44.1) over a sliding window
@@ -293,17 +294,15 @@ static void processBands() {
     sBeatHistIdx = (sBeatHistIdx + 1) % BEAT_HIST;
     if (sBeatHistIdx == 0) sBeatHistFull = true;
 
-    uint8_t bands[PP_AUDIO_BANDS] = {0};
+    uint8_t bands[PP_AUDIO_BANDS_ALL] = {0};
     // Bands 0-3 walk an octave each from 65 Hz; band 4 absorbs everything
-    // above 1040 Hz up to ~4160 Hz so cymbals/hats still register.  This
-    // isn't a metering analyser — it's lighting that *follows* the music.
-    const float startFreq = 65.0f;
-    const float topFreq   = 4160.0f;
-    for (int i = 0; i < (int)PP_AUDIO_BANDS; i++) {
-        float lowFreq  = startFreq * powf(2.0f, (float)i);
-        float highFreq = (i == (int)PP_AUDIO_BANDS - 1)
-                            ? topFreq
-                            : startFreq * powf(2.0f, (float)(i + 1));
+    // above 1040 Hz up to ~4160 Hz so cymbals/hats still register; band 5
+    // (the 6th post's) is the octave above that.  This isn't a metering
+    // analyser — it's lighting that *follows* the music.
+    static const float EDGES[PP_AUDIO_BANDS_ALL + 1] = { 65, 130, 260, 520, 1040, 4160, 8320 };
+    for (int i = 0; i < (int)PP_AUDIO_BANDS_ALL; i++) {
+        float lowFreq  = EDGES[i];
+        float highFreq = EDGES[i + 1];
         int itm = (int)(bandMagnitude(lowFreq, highFreq) * gain[i]);
         if (itm > 255) itm = 255;
         gain[i] *= (itm < 22) ? 1.01f : 0.97f;
@@ -398,6 +397,7 @@ static void processScope() {
 }
 
 static void spectrumTask(void*) {
+    bool yielded = false;
     for (;;) {
         if (!wantActive()) {
             freeBuffers();
@@ -421,6 +421,15 @@ static void spectrumTask(void*) {
         } else if (!sChordActive && chordBuffersUp) {
             freeChord();
         }
+
+        // The vocoder has the mic: reading too would split the stream between
+        // us and leave it grainy fragments.  The light bands hold meanwhile.
+        if (organMicInUse()) {
+            if (!yielded) { Serial.println("[MIC] standing aside for the vocoder"); yielded = true; }
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        if (yielded) { Serial.println("[MIC] vocoder done, mic back"); yielded = false; }
 
         if (!audioCodecRecord((uint8_t*)stereoBuf, SAMPLES_PER_READ * 2 * sizeof(int16_t))) {
             vTaskDelay(pdMS_TO_TICKS(10));
@@ -457,7 +466,7 @@ static void spectrumTask(void*) {
 
 void spectrumInit() {
     if (sActiveSem) return;
-    for (int i = 0; i < (int)PP_AUDIO_BANDS; i++) gain[i] = 60.0f;
+    for (int i = 0; i < (int)PP_AUDIO_BANDS_ALL; i++) gain[i] = 60.0f;
     // The ESP-DSP FFT twiddle table is GLOBAL and shared by every ESP32S3_FFT
     // instance; dsps_fft2r_init_fc32() sizes it on the first call and ignores
     // later ones.  We now run two sizes (1024 band + 4096 chord), so size the

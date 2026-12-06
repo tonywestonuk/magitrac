@@ -16,7 +16,7 @@ FileBrowser::FileBrowser(EPD_PainterAdafruit& d, GT911_Lite& touch)
     , _dragStartY(0), _dragStartScroll(0)
     , _scrollF(0.0f), _inertiaVel(0.0f), _inertiaActive(false), _inertiaMs(0)
     , _velSampleY(0), _velSampleMs(0), _suppressTap(false)
-    , _dragStartX(0), _gestureDir(0), _pressRow(-1), _swipeItem(-1)
+    , _dragStartX(0), _gestureDir(0), _pressRow(-1), _pressMs(0), _swipeItem(-1)
 {
     _title[0]      = '\0';
     _loadedName[0] = '\0';
@@ -143,8 +143,9 @@ void FileBrowser::drawListToolbar() {
     int first = _scroll + 1;
     int last  = _scroll + FB_LIST_ROWS;
     if (last > _itemCount) last = _itemCount;
-    char hint[64];
-    snprintf(hint, sizeof(hint), "%d-%d of %d  (drag scroll - swipe left to delete)",
+    char hint[96];
+    snprintf(hint, sizeof(hint),
+             "%d-%d of %d  (drag scroll - swipe left to delete - hold for versions)",
              first, last, _itemCount);
     _d.setTextSize(2);
     _d.setTextColor(COL_BLACK);
@@ -264,6 +265,7 @@ FileBrowserResult FileBrowser::poll() {
         _dragStartScroll = _scroll;
         _gestureDir      = 0;
         _pressRow        = hitListItem(sx, sy);
+        _pressMs         = millis();
         _velSampleY      = sy;
         _velSampleMs     = millis();
         _suppressTap     = _inertiaActive;   // a coast was running → tap only stops it
@@ -274,6 +276,20 @@ FileBrowserResult FileBrowser::poll() {
     }
 
     if (down && _wasDown) {
+        // ── Hold ── a row pressed and kept still.  This runs on idle frames
+        // too (no new event while the finger rests), so it gates on the
+        // panel's current finger-down: a slow loop must never turn a tap into
+        // a hold.  The finger is still down as the caller's popup opens, so
+        // this gesture ends here — the popup swallows its lift.
+        if (_gestureDir == 0 && _pressRow >= 0 && _pressRow < _itemCount &&
+            _swipeItem < 0 && _touch.isTouched && millis() - _pressMs >= FB_HOLD_MS) {
+            _wasDown     = false;
+            _suppressTap = false;
+            r.event = FileBrowserEvent::ITEM_HOLD;
+            r.index = _pressRow;
+            return r;
+        }
+
         // ── Move ── decide gesture direction, then scroll or reveal.
         int dx = sx - _dragStartX;
         int dy = sy - _dragStartY;

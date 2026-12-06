@@ -36,7 +36,7 @@ static PpStatePacket sState = {
     /*slider=*/255,    // default full brightness — matches the posts' control_data
                        // default; 0 here would make untouched/low look "off"
     /*flags=*/0,
-    /*postCount=*/5,    // sensible default until the client sets one
+    /*postCount=*/6,    // posts in the show (no client control sets it yet)
     /*flashCtrl=*/0,    // 0 = LayerFlashSoftener disabled on the post side
 };
 
@@ -158,13 +158,26 @@ void pixelpostSetEffect(uint8_t idx) {
 }
 
 void pixelpostSetTouchpad(uint8_t x, uint8_t y, bool touched) {
+    bool tapped;
     taskENTER_CRITICAL(&sLock);
+    // The posts launch a rocket on the press (a rising edge): the server's
+    // fireworks sounds need it too.
+    tapped = touched && !(sState.flags & PP_FLAG_TOUCHED) && sState.effectId == ppfw::EFFECT_ID;
     sState.touchX = x;
     sState.touchY = y;
     if (touched) sState.flags |=  PP_FLAG_TOUCHED;
     else         sState.flags &= ~PP_FLAG_TOUCHED;
     taskEXIT_CRITICAL(&sLock);
+    if (tapped) fireworksSoundTap(x, y);
     pixelpostSendStateNow();
+}
+
+void pixelpostShowState(uint8_t* effect, uint8_t* posts, bool* lit) {
+    taskENTER_CRITICAL(&sLock);
+    *effect = sState.effectId;
+    *posts  = sState.postCount;
+    *lit    = sState.slider > 0 && !(sState.flags & PP_FLAG_POWER_OFF);
+    taskEXIT_CRITICAL(&sLock);
 }
 
 void pixelpostSetSlider(uint8_t value) {
@@ -219,6 +232,7 @@ void pixelpostSendAudio(const uint8_t* bands,
     memcpy(pkt.bands, bands, PP_AUDIO_BANDS);
     pkt.beatSeq      = beatSeq;
     pkt.beatStrength = beatStrength;
+    memcpy(pkt.bandsExtra, bands + PP_AUDIO_BANDS, PP_AUDIO_BANDS_EXTRA);
 
     const uint8_t bcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
     esp_now_send(bcast, (const uint8_t*)&pkt, sizeof(pkt));

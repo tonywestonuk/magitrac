@@ -81,11 +81,24 @@ with a blank song called **Untitled**, which has no file.
   and checked; if it fails, nothing is replaced.
 - **NEW** — start again with a blank **Untitled** song. Nothing is written
   to the card until you save it. Unsaved changes get the same question.
-- **SAVE** — write the song back to its opened file. An untitled song has
+- **SAVE** — save the song to its opened file. An untitled song has
   none, so SAVE asks for a name, like SAVE AS.
 - **SAVE AS** — type a name: the song is renamed to it, saved under it, and
   that becomes its opened file. If another song already has the name you're
   asked "REPLACE &lt;name&gt;?" (NO goes back to the name).
+
+A save never writes over a song. Saving one that already has a file adds
+a new version beside it: `Song.mgt`, then `Song.2.mgt`, `Song.3.mgt`…
+The browser, the setlists and the server's screen show each song once,
+and loading it takes its newest version. A save with nothing changed
+adds no version. The older versions stay on the card (and in backups).
+
+**Hold a song** for a second to see its versions, newest first, each with
+its note count (six a page, **&lt; &gt;** for more). Tap one to load it;
+**CANCEL** or a tap outside the box closes the list. An older version
+loads with unsaved changes: **SAVE** makes it the newest version (a new
+one, so nothing is lost), and leaving it asks "SAVE CHANGES?" as usual.
+**DEL** removes every version of the song.
 
 Names are up to 19 characters: upper and lower case letters, digits,
 spaces, `-` and `_` (the keyboard greys out the rest; **123** shows the
@@ -225,7 +238,7 @@ exit you're asked "SAVE INSTRUMENTS?" — YES pushes the bank to the server.
 
 Live control of the server's drawbar organ: drag the nine drawbars, tap the
 voice type to cycle (DRAWBAR / TONEWHEEL / CLAUDE / NEBULA / PROC),
-toggle **VIB / LESLIE / DRIVE / VERB**, or grab a preset (FULL, JAZZ,
+toggle **VIB / LESLIE / DRIVE**, or grab a preset (FULL, JAZZ,
 GOSPEL, FLUTE, ROCK). Play your MIDI keyboard to sound it; every tweak
 streams live. HOME exits organ mode on both devices.
 

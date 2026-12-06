@@ -7,6 +7,7 @@
 #include "sample_record.h"
 #include "midi_player.h"
 #include "debug_log.h"
+#include "fm1_link.h"
 #include "hal/uart_ll.h"
 #ifdef ARDUINO
 #include "driver/uart.h"   // IDF UART API — used only to configure the peripheral
@@ -247,7 +248,12 @@ static volatile bool seqSongReaderBusy = false;
 // of spinning because the organ renders on this core below the MIDI task, and
 // a spin would starve it into a dropout; the FIFO can't run dry in a tick, so
 // the bytes leave exactly when they would have.
+//
+// While the USB-C link to the FM-1 is up, its copy goes first (fm1_link.cpp):
+// it never waits behind this FIFO.  Messages on the FM-1's own channels then
+// go that way only, leaving DIN to the Nord and the SAM2695.
 static inline void midiTx(uint8_t b) {
+    if (!fm1LinkMidiByte(b)) return;
     while (uart_ll_get_txfifo_len(midiHw) == 0) vTaskDelay(1);
     uart_ll_write_txfifo(midiHw, &b, 1);
 }
@@ -2280,6 +2286,25 @@ static volatile uint8_t seqAudProgram     = 0;
 // reason as the audition program change above.
 static volatile bool seqColSetupPending = false;
 
+// The FM-1 (SPAMPY, ~/spampy's Magitrac build) set to listen where the songs
+// and the AI expect it: synth tracks 1-4 on channels 11-14, its drum track on
+// 10, every other channel ignored (OTHER = OFF), IN = NOTES.  Sent before each
+// song's patches so a setting changed on its panel is put back.  The FM-1
+// saves it only when it differs; other gear ignores the non-commercial (7D) ID.
+static void seqSendFm1Setup() {
+    static const uint8_t msg[] = { 0xF0, 0x7D, 0x4D, 0x47, 0x01,
+                                   11, 12, 13, 14,   // synth tracks 1-4
+                                   10,               // drum track
+                                   1,                // OTHER = OFF
+                                   0,                // IN = NOTES
+                                   0xF7 };
+    for (uint8_t b : msg) midiTx(b);
+    seqOutStatus = 0;
+    fm1LinkPoke();                 // and ask it onto the USB-C link for a while (fm1_link.cpp)
+}
+static volatile bool seqFm1SetupPending = false;
+static volatile uint8_t seqLinkTestSecs = 0;     // pending FM-1 link-test SysEx (0 = none)
+
 static void seqAuditionRawNoteImpl(uint8_t channel, uint8_t note, uint8_t velocity,
                                    uint8_t col) {
     // SFX: play column `col`'s sample at the raw MIDI pitch (60 = native +
@@ -2335,6 +2360,14 @@ void sequencerSendPatchesNow() {
     seqColSetupPending = true;
 }
 
+void sequencerSendFm1SetupNow() {
+    seqFm1SetupPending = true;
+}
+
+void sequencerSendLinkTestNow(uint8_t secs) {
+    seqLinkTestSecs = secs ? (secs & 0x7F) : 1;
+}
+
 // Hand the codec between the organ and the samples (see seqOrganYielded).
 static void seqOrganSampleTick() {
     if (!seqRunning) { seqSfxParkN = seqPadParkN = 0; return; }
@@ -2371,7 +2404,37 @@ static void seqOrganSampleTick() {
     debugPrintf("[SEQ] organ back\n");
 }
 
+// A sound picked on the FM-1's panel (fm1_link.cpp): the channel has it now,
+// so the cache says so (a block change won't send the old one back over it),
+// and the loop task puts it into the song (sequencerTakeFm1Patch): the latest
+// per channel, however long a load or a push holds it back.
+static uint32_t seqFm1Pick[16];          // 0 = none, else 0x10000 | bank << 8 | program
+
+static __attribute__((unused)) void seqFm1Patch(uint8_t ch, uint8_t bank, uint8_t prog) {
+    ch &= 15;
+    __atomic_store_n(&seqFm1Pick[ch], 0x10000u | (uint32_t)bank << 8 | prog, __ATOMIC_RELEASE);
+    seqChanBank[ch] = bank;
+    seqChanProg[ch] = prog;
+}
+
+bool sequencerTakeFm1Patch(uint8_t* ch, uint8_t* bank, uint8_t* prog) {
+    for (uint8_t c = 0; c < 16; c++) {
+        uint32_t v = __atomic_exchange_n(&seqFm1Pick[c], 0u, __ATOMIC_ACQ_REL);
+        if (v) { *ch = c; *bank = (uint8_t)(v >> 8); *prog = (uint8_t)v; return true; }
+    }
+    return false;
+}
+
 void sequencerRawAuditionTick() {
+#ifdef ARDUINO
+    // The USB-C link to the FM-1.  When the channels it takes off DIN change
+    // (link up / down), DIN's next message sends its status afresh.
+    if (fm1LinkTick(uart_ll_is_tx_idle(midiHw))) seqOutStatus = 0;
+    {
+        uint8_t ch, bank, prog;
+        while (fm1LinkTakePatch(&ch, &bank, &prog)) seqFm1Patch(ch, bank, prog);
+    }
+#endif
     // Organ release parked by an FFFF row-stop (see seqOrganReleasePending).
     if (seqOrganReleasePending) seqOrganRelease();
     seqOrganSampleTick();
@@ -2389,10 +2452,27 @@ void sequencerRawAuditionTick() {
         if (srvHasActive && !seqRunning && !seqPreview) {
             const Song* s = seqSong();
             uint8_t pat = (s && s->startPattern < seqNumPat(s)) ? s->startPattern : 0;
+            seqSendFm1Setup();
             seqSendColumnSetup(pat, /*force=*/true);
             seqOutStatus = 0;
         }
         seqSongReaderBusy = false;
+    }
+
+    if (seqFm1SetupPending && !seqRunning && !seqPreview) {
+        seqFm1SetupPending = false;
+        seqSendFm1Setup();
+    }
+    if (!seqRunning && !seqPreview && fm1LinkHelloDue()) {
+        static const uint8_t hello[] = { 0xF0, 0x7D, 0x4D, 0x47, 0x04, 0xF7 };   // the FM-1: come onto USB-C
+        for (uint8_t b : hello) midiTx(b);
+        seqOutStatus = 0;
+    }
+    if (seqLinkTestSecs && !seqRunning && !seqPreview) {
+        const uint8_t msg[] = { 0xF0, 0x7D, 0x4D, 0x47, 0x03, seqLinkTestSecs, 0xF7 };
+        seqLinkTestSecs = 0;
+        for (uint8_t b : msg) midiTx(b);
+        seqOutStatus = 0;
     }
 
     // Emit any pending program change first so the kit is selected before the
@@ -2589,6 +2669,10 @@ static void seqApplyNoteSetImpl(uint8_t pattern, uint8_t row, uint8_t col, const
 
 bool sequencerIsRunning() {
     return seqRunning;
+}
+
+bool sequencerIsPreviewing() {
+    return seqPreview;
 }
 
 uint16_t sequencerCurrentBPM() {

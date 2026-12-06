@@ -76,11 +76,22 @@ void sequencerAuditionProgram(uint8_t channel, uint8_t program);
 // deferred to the MIDI task (in sequencerRawAuditionTick) so it shares the
 // running-status cache instead of racing it from the command/loop task.
 void sequencerSendPatchesNow();
+// The FM-1's MIDI setup SysEx (channels 11-14 + drums 10, see seqSendFm1Setup),
+// on its own: sent by the MIDI task the next time the sequencer is stopped.
+void sequencerSendFm1SetupNow();
+// The FM-1's USB-C link test (link_test.cpp): F0 7D 4D 47 03 <secs> F7, sent
+// on the MIDI task once the sequencer is stopped.
+void sequencerSendLinkTestNow(uint8_t secs);
+
+// A sound picked on the FM-1's panel (over its USB-C link), for the loop task
+// to put into the song: MIDI channel 0-15, bank (as CC32 selects it), program.
+bool sequencerTakeFm1Patch(uint8_t* ch, uint8_t* bank, uint8_t* prog);
 // Call every MIDI-task iteration: emits the deferred patch flush / audition
 // program change and drains the audition queue when its hold timer expires.
 void sequencerRawAuditionTick();
 
 bool     sequencerIsRunning();
+bool     sequencerIsPreviewing();   // the editor's preview loop
 uint16_t sequencerCurrentBPM();  // live BPM — updated each performer snap
 void     sequencerSetBPM(uint16_t bpm);  // set live BPM immediately (e.g. from config edit)
 void sequencerTick();

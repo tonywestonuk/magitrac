@@ -210,6 +210,7 @@ void pairingOnMagiLinkConnected() {
     sCancelArmed     = false;
     needsFullRedraw  = true;
     Serial.println("[PAIR] MagiLink session established");
+    ramLog("connected");
 }
 
 void pairingOnMagiLinkDisconnected() {

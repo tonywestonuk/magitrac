@@ -43,6 +43,8 @@ static const int FB_LIST_DRAG_THRESH = 12;
 // Swipe-left on a list row reveals a per-row DEL button (iOS-style).
 static const int FB_SWIPE_THRESH     = 55;    // px leftward to reveal DEL
 static const int FB_ROWDEL_W         = 150;   // DEL button width on a revealed row
+// Hold a row still this long: ITEM_HOLD (the song's versions).
+static const uint32_t FB_HOLD_MS     = 1000;
 
 // ── Events ────────────────────────────────────────────────────────────────────
 
@@ -54,6 +56,8 @@ enum class FileBrowserEvent : uint8_t {
     SAVE_AS,
     ITEM_TAP,     // result.index = index into the item list (itemName())
     ITEM_DELETE,  // result.index = same; the swiped row's DEL was tapped
+    ITEM_HOLD,    // result.index = same; held FB_HOLD_MS with the finger still
+                  // down — the caller's popup takes that finger's lift
 };
 
 struct FileBrowserResult {
@@ -66,7 +70,8 @@ struct FileBrowserResult {
 // Song browser: header (title + HOME), a toolbar strip, the item area and a
 // footer (NEW / SAVE <name> / SAVE AS).  The item area is seven full-width
 // rows over the WHOLE item list, drag-scroll with inertia; the toolbar shows
-// "a-b of N".  Swipe a row left to reveal its DEL button.
+// "a-b of N".  Swipe a row left to reveal its DEL button; hold a row for
+// ITEM_HOLD.
 //
 // Usage:
 //   1. Call open() once when entering the browser state (resets scroll).
@@ -141,6 +146,7 @@ private:
     int   _dragStartX;        // press x (horizontal-swipe detection)
     int   _gestureDir;        // 0 undecided, 1 vertical scroll, 2 horizontal
     int   _pressRow;          // abs item index under the press (-1 = none)
+    uint32_t _pressMs;        // millis() at the press (ITEM_HOLD)
     int   _swipeItem;         // abs item index showing DEL, -1 = none
     bool  hitRowDel(int sx, int sy) const;   // tap on the revealed row's DEL
 

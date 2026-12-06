@@ -63,6 +63,7 @@ static float    s_leslieRate  = 0.0f;                 // current Hz (ramped)
 // Tube drive: 0=off, 1=on — gentle soft-clip warmth.
 static const float DRIVE_GAIN = 1.8f;
 
+#if ORGAN_REVERB
 // Stereo reverb: 0=off, 1=room, 2=hall.  Freeverb-lite — 6 parallel damped
 // feedback combs + 3 series allpasses per channel, mono-fed, with the right
 // channel's delays offset (+23 samples, freeverb's "stereospread") so the tail
@@ -93,6 +94,7 @@ static const int RV_DAMP_Q8[3]  = { 0,    90,     64 }; // LP amount .35/.25 (at
 static int s_rvDampQ8[3];                                // the same cutoffs at this rate (organInit)
 static const int RV_WET_Q15[3]  = { 0, 19661, 29491 };  // wet mix   .60/.90
 static const int RV_IN_Q15 = 655;                       // input scale ~0.02
+#endif
 
 static volatile int s_vibChorus = 0;   // 0..6
 static volatile int s_leslie    = 0;   // 0..2
@@ -175,6 +177,7 @@ static float voc_gate = 25.0f;
 // Set by the audio task for each pass: the VOCODER sound is selected AND its
 // mic feed is in step (see organTaskFn).  renderBlock runs the vocoder only then.
 static bool    s_vocBlock = false;
+static volatile bool s_micInUse = false;      // organMicInUse(): the vocoder is selected and playing
 static int16_t s_micBlock[BLOCK_FRAMES * 2];   // modulator block (LEFT = mic), full-duplex
 
 static float voc_mb0[VOC_BANDS], voc_ma1[VOC_BANDS], voc_ma2[VOC_BANDS];   // analysis (mic)
@@ -958,10 +961,12 @@ static void renderBlock(int16_t* out) {
         reedScale *= powf(10.0f, -0.075f * (float)s_param[4]);
     }
 
+#if ORGAN_REVERB
     int rvb      = s_reverb;
     int rvFb     = RV_FB_Q15[rvb];
     int rvDamp   = s_rvDampQ8[rvb];
     int rvWet    = RV_WET_Q15[rvb];
+#endif
 
     // Leslie rotor speed ramps toward its target (inertia on a slow/fast/stop switch).
     float lesTarget = (s_leslie == 2) ? LESLIE_FAST_HZ : (s_leslie == 1) ? LESLIE_SLOW_HZ : 0.0f;
@@ -1164,6 +1169,7 @@ static void renderBlock(int16_t* out) {
         l += side;
         r -= side;
 
+#if ORGAN_REVERB
         // 4. Stereo reverb — mono-fed comb/allpass bank per channel, added on
         // top of the dry signal.  The tail keeps ringing after note-off (the
         // synth task only sleeps when the organ deactivates, so tails play out).
@@ -1201,6 +1207,7 @@ static void renderBlock(int16_t* out) {
                 ch += (wet * rvWet) >> 15;
             }
         }
+#endif
 
         if (l >  32767) l =  32767;
         if (l < -32768) l = -32768;
@@ -1250,16 +1257,19 @@ static void organTaskFn(void*) {
     uint32_t ldSum = 0, ldMax = 0, ldN = 0, ldLate = 0, ldSynth = 0;
     int      ldVoices = 0;
     uint32_t ldSince = millis();
+    uint32_t ldMicShort = 0;     // vocoder passes whose mic block came up short
+    int      ldMicPk    = 0;     // loudest mic sample this second
 #endif
     bool vocWas   = false;
     int  vocPrime = 0;
     for (;;) {
-        if (!s_active) { vocWas = false; vTaskDelay(pdMS_TO_TICKS(20)); continue; }
+        if (!s_active) { vocWas = false; s_micInUse = false; vTaskDelay(pdMS_TO_TICKS(20)); continue; }
         scratchClaim();
         drainEvents();
 
         // Full-duplex: the mic block is the vocoder's modulator for this pass.
         bool voc = (s_passType == ORGAN_PROC && s_passSel == PROC_IDX_VOC);
+        s_micInUse = voc;
         if (voc && !vocWas) {
             vocPrime = VOC_PRIME_BLOCKS;
             vocoderReset();              // stale filter state → a click (this task owns it)
@@ -1279,7 +1289,16 @@ static void organTaskFn(void*) {
                                                   VOC_READ_WAIT_MS);
                 if (got < sizeof(s_micBlock)) {
                     memset((uint8_t*)s_micBlock + got, 0, sizeof(s_micBlock) - got);
+#if ORGAN_LOAD_LOG
+                    ldMicShort++;
+#endif
                 }
+#if ORGAN_LOAD_LOG
+                for (int i = 0; i < BLOCK_FRAMES; i++) {
+                    int a = abs(s_micBlock[2 * i]);
+                    if (a > ldMicPk) ldMicPk = a;
+                }
+#endif
             }
         }
 
@@ -1309,6 +1328,10 @@ static void organTaskFn(void*) {
                               (int)s_type, (int)s_procSel,
                               (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                               (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+            if (voc && (ldVoices > 0 || ldLate > 0))
+                Serial.printf("[ORGAN] vocoder mic: short blocks %lu/%lu, peak %d\n",
+                              (unsigned long)ldMicShort, (unsigned long)ldN, ldMicPk);
+            ldMicShort = 0; ldMicPk = 0;
             ldSum = ldMax = ldN = ldLate = ldSynth = 0;
             ldVoices = 0;
             ldSince = millis();
@@ -1319,11 +1342,13 @@ static void organTaskFn(void*) {
 
 // ── Public API ────────────────────────────────────────────────────────────────
 void organInit() {
+#if ORGAN_REVERB
     // Reverb damping: a one-pole keeps its cutoff when its per-sample
     // coefficient d becomes d^(32 kHz / rate).
     for (int i = 0; i < 3; i++)
         s_rvDampQ8[i] = (int)lrintf(256.0f * powf(RV_DAMP_Q8[i] / 256.0f,
                                                    32000.0f / (float)AUDIO_CODEC_RATE_HZ));
+#endif
     for (int i = 0; i < SINE_SIZE; i++)
         sineTab[i] = (int16_t)lrintf(32767.0f * sinf(2.0f * PI * i / SINE_SIZE));
     // Tonewheel waveform: a quasi-sine wheel.  Find the peak first, then
@@ -1375,8 +1400,10 @@ void organInit() {
     // noteOn path (soft-double powf) — 4096 left thin margin.
     // Core 1, below the MIDI task (priority 10): on core 0 WiFi, lwIP and the
     // mic task all preempt it; here only the MIDI task does, and that still
-    // runs the moment its tick wakes it.
-    xTaskCreatePinnedToCore(organTaskFn, "ORGAN", 6144, nullptr, 5, nullptr, 1);
+    // runs the moment its tick wakes it.  Priority 8, above the MagiLink
+    // worker (5, not pinned): level with it, the scheduler shared the core
+    // between them a tick at a time and a block took twice as long.
+    xTaskCreatePinnedToCore(organTaskFn, "ORGAN", 6144, nullptr, 8, nullptr, 1);
 }
 
 void organSetActive(bool on) {
@@ -1400,6 +1427,7 @@ void organSetActive(bool on) {
 }
 
 bool organActive() { return s_active; }
+bool organMicInUse() { return s_micInUse; }
 
 void organNoteOn(uint8_t note, uint8_t velocity, uint8_t pan) {
     if (!s_active || !s_evtQueue) return;

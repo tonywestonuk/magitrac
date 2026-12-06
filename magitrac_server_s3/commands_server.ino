@@ -9,6 +9,8 @@
 #include "NoteGrid.h"
 #include "SongMigration.h"
 #include "midi_player.h"
+#include "fm1_link.h"
+#include "link_test.h"
 #include "SampleManifest.h"
 #include "sample_record.h"
 #include "pitch_detect.h"
@@ -16,6 +18,7 @@
 #include "esp32s3_dsp.h"   // ESP32S3_FFT — spectrogram (same engine as pixelpost bands)
 #include "claude_ai.h"
 #include "song_text.h"
+#include "song_versions.h"
 
 // ── Direct-from-Mac PixelPost OTA (client FW button) ──────────────────────────
 // The client's FW button triggers MSG_PIXELPOST_FIRMWARE_UPDATE; the server then
@@ -259,7 +262,7 @@ static volatile uint8_t sNoteSetQTail = 0;
 // written only by the worker, tail only by the loop.  The tail advances AFTER
 // an operation has run, so "queue not empty" also means "one is in progress".
 enum {
-    OP_LOAD_NAME = 1,   // name
+    OP_LOAD_NAME = 1,   // name, a | b << 8 = version (0 = the latest)
     OP_LOAD_INDEX,      // a = page, b = index
     OP_SAVE_ACTIVE,     // name, a = isAutosave
     OP_NEW_SONG,
@@ -267,6 +270,7 @@ enum {
     OP_PUSH_DONE,       // a full-song push finished streaming in
     OP_DELETE,          // name
     OP_PATCH,           // offset, len, data
+    OP_VERSIONS,        // name: tell the client which versions it has
 };
 struct SongOp {
     uint16_t seq;
@@ -613,9 +617,28 @@ static int srvNameCmp(const void* a, const void* b) {
 // with the instrument bank near the top of this file: SRV_MAX_SONGS rows in
 // PSRAM, allocated in commandsInit(); srvListSongs returns 0 if it is missing.
 
-// ── List .mgt files in /songs ──────────────────────────────────────────────────
-// Returns names sorted alphabetically (case-insensitive) so every paginated
-// list the client assembles is in a stable, sorted order.
+// Song versions (song_versions.h): a song is named by its base file
+// ("Song.mgt") and its versions sit beside it (Song.2.mgt, Song.3.mgt, ...).
+// A stem buffer holds the longest name a list row can carry; a file buffer
+// holds the longest version file name ("<19 chars>.9999.mgt").
+#define SRV_STEM_MAX (SRV_FNAME_MAX - 4)
+#define SRV_VFILE_MAX (SRV_FNAME_MAX + 8)
+
+// The next file's name (no path) in directory `d`, or nullptr at the end.
+// readdir only — unlike openNextFile, it doesn't open each file.
+static const char* srvNextFile(File& d, String& buf) {
+    for (;;) {
+        bool isDir = false;
+        buf = d.getNextFileName(&isDir);
+        if (buf.length() == 0) return nullptr;
+        if (!isDir) return buf.c_str() + buf.lastIndexOf('/') + 1;
+    }
+}
+
+// ── List the songs in /songs ───────────────────────────────────────────────────
+// One row per song, named by its base file however many versions it has, and
+// sorted case-insensitively so every paginated list the client assembles is in
+// a stable order.
 int srvListSongs(char names[][SRV_FNAME_MAX], int maxFiles) {
     if (!srvSdOk || !names) return 0;
     SdLock _;
@@ -625,31 +648,93 @@ int srvListSongs(char names[][SRV_FNAME_MAX], int maxFiles) {
         return 0;
     }
     int count = 0;
-    while (count < maxFiles) {
-        File e = d.openNextFile();
-        if (!e) break;
-        if (!e.isDirectory()) {
-            const char* fn = e.name();
-            const char* sl = strrchr(fn, '/');
-            if (sl) fn = sl + 1;
-            int len = (int)strlen(fn);
-            // Dot-files are skipped: macOS leaves a "._Name.mgt" sidecar beside
-            // every file copied over USB-MSC, and it is not a song.
-            if (fn[0] != '.' && len >= 4) {
-                const char* ext = fn + len - 4;
-                if (ext[0] == '.' && (ext[1]=='m'||ext[1]=='M') &&
-                    (ext[2]=='g'||ext[2]=='G') && (ext[3]=='t'||ext[3]=='T')) {
-                    strncpy(names[count], fn, SRV_FNAME_MAX - 1);
-                    names[count][SRV_FNAME_MAX - 1] = '\0';
-                    count++;
-                }
-            }
-        }
-        e.close();
+    String buf;
+    const char* fn;
+    while (count < maxFiles && (fn = srvNextFile(d, buf)) != nullptr) {
+        // Not a song: anything but .mgt, and dot-files — macOS leaves a
+        // "._Name.mgt" sidecar beside every file copied from a Mac.
+        char stem[SRV_STEM_MAX];
+        int  ver;
+        if (!songVersionSplit(fn, stem, sizeof(stem), &ver)) continue;
+        char base[SRV_FNAME_MAX];
+        songVersionFile(stem, 1, base, sizeof(base));
+        bool listed = false;
+        for (int i = 0; i < count && !listed; i++)
+            listed = (strcasecmp(names[i], base) == 0);
+        if (!listed) strcpy(names[count++], base);
     }
     d.close();
     qsort(names, count, SRV_FNAME_MAX, srvNameCmp);
     return count;
+}
+
+// Song `stem`'s latest version: its number (0 = the song has no file) and, when
+// `file` is given, its file name.  Caller holds SdLock.
+static int srvSongLatestLocked(const char* stem, char* file, size_t cap) {
+    File d = SD.open(SRV_SONGS_DIR);
+    if (!d || !d.isDirectory()) return 0;
+    int best = 0;
+    String buf;
+    const char* fn;
+    while ((fn = srvNextFile(d, buf)) != nullptr) {
+        char s[SRV_STEM_MAX];
+        int  ver;
+        if (songVersionSplit(fn, s, sizeof(s), &ver) && ver > best && strcasecmp(s, stem) == 0) {
+            best = ver;
+            if (file) {
+                strncpy(file, fn, cap - 1);
+                file[cap - 1] = '\0';
+            }
+        }
+    }
+    d.close();
+    return best;
+}
+
+// Answers MSG_SONG_VERSIONS_REQ: song `name`'s versions, newest first, each
+// with its note count (from the file size — no file is read).
+static void sendSongVersions(const char* name) {
+    MsgSongVersions m;
+    memset(m.name, 0, sizeof(m.name));
+    strncpy(m.name, name, sizeof(m.name) - 1);
+    m.total = 0;
+    m.count = 0;
+    char file[SRV_VFILE_MAX];
+    char stem[SRV_STEM_MAX];
+    int  ver;
+    snprintf(file, sizeof(file), "%s.mgt", name);
+    if (srvSdOk && songVersionSplit(file, stem, sizeof(stem), &ver)) {
+        uint16_t vers[SV_MAX];
+        int      n = 0;
+        SdLock _;
+        File d = SD.open(SRV_SONGS_DIR);
+        if (d && d.isDirectory()) {
+            String buf;
+            const char* fn;
+            while ((fn = srvNextFile(d, buf)) != nullptr) {
+                char s[SRV_STEM_MAX];
+                if (!songVersionSplit(fn, s, sizeof(s), &ver) || strcasecmp(s, stem) != 0) continue;
+                m.total++;
+                songVersionKeepNewest(vers, &n, SV_MAX, ver);
+            }
+            d.close();
+        }
+        for (int i = 0; i < n; i++) {
+            char path[48];
+            songVersionFile(stem, vers[i], file, sizeof(file));
+            snprintf(path, sizeof(path), "%s/%s", SRV_SONGS_DIR, file);
+            File f = SD.open(path);
+            m.v[i].version = vers[i];
+            m.v[i].notes   = f ? (uint16_t)songCompactNoteCount((uint32_t)f.size()) : 0;
+            if (f) f.close();
+        }
+        m.count = (uint8_t)n;
+    }
+    Serial.printf("[CMD] versions of '%s': %u\n", name, (unsigned)m.total);
+    if (!gMagiLink.isConnected()) return;   // SdLock released above: never send under it
+    gMagiLink.acquireMutex();
+    gMagiLink.send(&m, sizeof(m));
+    gMagiLink.releaseMutex();
 }
 
 // ── Send song list page to client ──────────────────────────────────────────────
@@ -908,6 +993,7 @@ static void commitActiveSong() {
     srvActiveDirty      = false;
     gSamplePreloadDirty = true;
     sAiUndoValid        = false;   // a different song: the AI's UNDO no longer applies
+    ramLog("song in");
 }
 
 // The blank song NEW makes and the server boots with: "Untitled", no file
@@ -998,19 +1084,30 @@ static void sendLoadFailedToClient(uint8_t reason) {
 
 // ── Load a song file into the active buffer ────────────────────────────────────
 // The one place a song file becomes the active song — shared by the
-// client-requested load and the server-screen load.  Reads + migrates `path`
-// (legacy versions are upgraded on the way in) and, only if that succeeds,
-// commits it as the active song named `fileName` (with .mgt).
+// client-requested load and the server-screen load.  `fileName` names the song
+// by its base file ("Song.mgt"); its latest version is read (song_versions.h),
+// or version `version` when that isn't 0, and, only if that succeeds,
+// committed as the active song under that name.  An older version comes in
+// with unsaved changes: saving it makes it the latest.
 //
 // Returns 0 on success, else a SongLoadFailReason.  Nothing is sent to the
 // client and nothing is drawn — callers report.  *activeKept says whether the
 // previous active song survived a failure: true when the read was staged,
 // false when there was no staging buffer and it had to be read in place.
-static uint8_t srvLoadSongFile(const char* path, const char* fileName, bool* activeKept) {
+static uint8_t srvLoadSongFile(const char* fileName, uint16_t version, bool* activeKept) {
     *activeKept = true;
     if (!srvBufOk) {
         Serial.println("[CMD] load refused — no song buffer (see PSRAM report at boot)");
         return SONG_LOAD_FAIL_NO_MEMORY;
+    }
+    // `fileName` names the song (its base file); what loads is its latest version.
+    char stem[SRV_STEM_MAX];
+    int  ver;
+    char path[48];
+    snprintf(path, sizeof(path), "%s/%s", SRV_SONGS_DIR, fileName);
+    if (!songVersionSplit(fileName, stem, sizeof(stem), &ver)) {
+        Serial.printf("[CMD] song load: '%s' is not a song name\n", fileName);
+        return SONG_LOAD_FAIL_NOT_FOUND;
     }
 
     // Read into the staging buffer so nothing is committed until the file has
@@ -1024,15 +1121,25 @@ static uint8_t srvLoadSongFile(const char* path, const char* fileName, bool* act
     if (!staged) quiesceSongReaders();
 
     bool    loaded = false;
+    bool    older  = false;   // a version before the latest
     uint8_t fail   = SONG_LOAD_FAIL_NOT_FOUND;
     {
         SdLock _;
-        File f = SD.open(path);
+        char file[SRV_VFILE_MAX];
+        File f;
+        int  latest = srvSongLatestLocked(stem, file, sizeof(file));
+        if (latest > 0 && version > 0 && version != latest) {
+            songVersionFile(stem, version, file, sizeof(file));
+            older = true;
+        }
+        if (latest > 0) {
+            snprintf(path, sizeof(path), "%s/%s", SRV_SONGS_DIR, file);
+            f = SD.open(path);
+        }
         SongFileHeader hdr;
         bool hdrRead = f && f.read((uint8_t*)&hdr, sizeof(hdr)) == (int)sizeof(hdr);
         // No file at all stays NOT_FOUND.  A short header is an SD read
-        // problem; a whole header with the wrong magic is simply not a song
-        // (e.g. a macOS "._name.mgt" sidecar).
+        // problem; a whole header with the wrong magic is simply not a song.
         if (f) fail = hdrRead ? SONG_LOAD_FAIL_BAD_FILE : SONG_LOAD_FAIL_READ;
         if (hdrRead && hdr.magic == SONG_FILE_MAGIC) {
             // From here a reader that gives up means the body came up short
@@ -1067,9 +1174,9 @@ static uint8_t srvLoadSongFile(const char* path, const char* fileName, bool* act
         memcpy(active, song, sizeof(Song));
     }
 
-    strncpy(srvActiveName, fileName, sizeof(srvActiveName) - 1);
-    srvActiveName[sizeof(srvActiveName) - 1] = '\0';
+    songVersionFile(stem, 1, srvActiveName, sizeof(srvActiveName));
     commitActiveSong();
+    if (older) srvActiveDirty = true;
     Serial.printf("[CMD] song load OK '%s' %u bytes\n", path, (unsigned)srvActiveBufLen);
     return 0;
 }
@@ -1078,13 +1185,13 @@ static uint8_t srvLoadSongFile(const char* path, const char* fileName, bool* act
 // Returns true only if the song loaded and became the active song.  On any
 // failure the client is told (MSG_SONG_LOAD_FAILED) and, when the staging
 // buffer exists, the previously active song is left untouched and playing.
-static bool sendSongDataFromPath(const char* path, const char* displayName) {
+static bool sendSongDataFile(const char* fileName, uint16_t version) {
     char prevName[SRV_FNAME_MAX];                 // the song we may be leaving
     strncpy(prevName, srvActiveName, sizeof(prevName) - 1);
     prevName[sizeof(prevName) - 1] = '\0';
 
     bool    activeKept = true;
-    uint8_t fail = srvLoadSongFile(path, displayName, &activeKept);
+    uint8_t fail = srvLoadSongFile(fileName, version, &activeKept);
     if (fail) {
         if (!activeKept) sendNoSongToClient();    // the in-place read wiped it — say so
         sendLoadFailedToClient(fail);
@@ -1111,7 +1218,7 @@ static bool sendSongDataFromPath(const char* path, const char* displayName) {
             }
         }
         snprintf(autopath, sizeof(autopath), "%s/%s",
-                 SRV_AUTOSAVE_DIR, displayName);          // also has .mgt
+                 SRV_AUTOSAVE_DIR, srvActiveName);        // also has .mgt
         if (SD.exists(autopath)) {
             SD.remove(autopath);
             Serial.printf("[CMD] discarded draft on reload '%s'\n", autopath);
@@ -1121,7 +1228,7 @@ static bool sendSongDataFromPath(const char* path, const char* displayName) {
     // Push the loaded song to the client via the MagiLink HEADER+BODY stream.
     // Same path as the unsolicited push after handshake.
     Serial.printf("[CMD] sendSongData '%s' %u bytes — pushing\n",
-                  path, (unsigned)srvActiveBufLen);
+                  srvActiveName, (unsigned)srvActiveBufLen);
     sendActiveSongToClient();
     return true;
 }
@@ -1140,22 +1247,18 @@ static bool sendSongData(uint8_t page, uint8_t index) {
         return false;
     }
 
-    // Copy the name out of the shared scratch before the send call — keeps this
-    // independent of whether sendSongDataFromPath ever re-enumerates.
+    // Copy the name out of the shared scratch before the load: it scans the
+    // card again to find the song's latest version.
     char name[SRV_FNAME_MAX];
     strncpy(name, files[fileIdx], sizeof(name) - 1);
     name[sizeof(name) - 1] = '\0';
-    char path[48];
-    snprintf(path, sizeof(path), "%s/%s", SRV_SONGS_DIR, name);
-    return sendSongDataFromPath(path, name);
+    return sendSongDataFile(name, 0);
 }
 
-static bool sendSongDataByName(const char* name) {
-    char path[48];
-    snprintf(path, sizeof(path), "%s/%s.mgt", SRV_SONGS_DIR, name);
-    char display[SRV_FNAME_MAX];
-    snprintf(display, sizeof(display), "%s.mgt", name);
-    return sendSongDataFromPath(path, display);
+static bool sendSongDataByName(const char* name, uint16_t version) {
+    char file[SRV_VFILE_MAX];
+    snprintf(file, sizeof(file), "%s.mgt", name);
+    return sendSongDataFile(file, version);
 }
 
 // ── Sample editor: waveform overview peaks ────────────────────────────────────
@@ -1534,12 +1637,10 @@ static void applySongPatch(const MsgSetSongData* msg) {
 // directory scan the list was built from, and a fresh scan can differ.
 uint8_t srvLoadSongLocal(const char* bareName) {
     if (!bareName || bareName[0] == '\0') return SONG_LOAD_FAIL_NOT_FOUND;
-    char file[SRV_FNAME_MAX + 8];
+    char file[SRV_VFILE_MAX];
     snprintf(file, sizeof(file), "%s.mgt", bareName);
-    char path[48];
-    snprintf(path, sizeof(path), "%s/%s", SRV_SONGS_DIR, file);
     bool activeKept = true;
-    return srvLoadSongFile(path, file, &activeKept);
+    return srvLoadSongFile(file, 0, &activeKept);
 }
 
 // ── Verified song write ───────────────────────────────────────────────────────
@@ -1553,6 +1654,21 @@ uint8_t srvLoadSongLocal(const char* bareName) {
 // Retries once.  Returns true only when the committed file is verified.
 //
 // Caller MUST already hold SdLock — sSdMutex is non-recursive, do not re-lock.
+
+// CRC of the file at `path`, comparable with songCrc32().  False if it won't open.
+static bool srvFileCrc32(const char* path, uint32_t* crc) {
+    File rf = SD.open(path, FILE_READ);
+    if (!rf) return false;
+    uint32_t c = 0;
+    uint8_t  buf[256];
+    int      r;
+    while ((r = rf.read(buf, sizeof(buf))) > 0)
+        c = magiCrc32(c, buf, (size_t)r);
+    rf.close();
+    *crc = c;
+    return true;
+}
+
 static bool writeSongVerified(const char* path, const Song* song) {
     // Temp file in the same directory as the target so the rename stays intra-FS.
     char tmp[64];
@@ -1586,16 +1702,7 @@ static bool writeSongVerified(const char* path, const Song* song) {
 
         // Read it straight back and CRC the bytes that actually landed.
         uint32_t crcDisk = 0;
-        bool readOk = false;
-        File rf = SD.open(tmp, FILE_READ);
-        if (rf) {
-            readOk = true;
-            uint8_t buf[256];
-            int r;
-            while ((r = rf.read(buf, sizeof(buf))) > 0)
-                crcDisk = magiCrc32(crcDisk, buf, (size_t)r);
-            rf.close();
-        }
+        bool readOk = srvFileCrc32(tmp, &crcDisk);
         if (!readOk || crcDisk != crcMem) {
             Serial.printf("[CMD] save-verify: VERIFY FAIL (try %d) crcMem=%08X crcDisk=%08X sz=%u\n",
                           attempt, (unsigned)crcMem, (unsigned)crcDisk, (unsigned)sz);
@@ -1643,6 +1750,43 @@ static bool writeSongVerified(const char* path, const Song* song) {
     else
         Serial.printf("[CMD] save-verify: GAVE UP on '%s' — previous file (if any) left in place\n", path);
     return false;
+}
+
+// Saves `song` as song `stem`'s next version — Song.mgt if it has no file yet,
+// else one past its latest (song_versions.h), spelt like the files already on
+// the card.  Never writes over a file.  A song the same as its latest version
+// is already saved: no new version.  Caller holds SdLock.
+static bool writeSongNewVersion(const char* stem, const Song* song) {
+    char latest[SRV_VFILE_MAX];
+    char cardStem[SRV_STEM_MAX];
+    int  ver = srvSongLatestLocked(stem, latest, sizeof(latest));
+    if (ver > 0) {
+        char     path[48];
+        uint32_t crc;
+        snprintf(path, sizeof(path), "%s/%s", SRV_SONGS_DIR, latest);
+        if (srvFileCrc32(path, &crc) && crc == songCrc32(song)) {
+            Serial.printf("[CMD] save: '%s' unchanged — no new version\n", path);
+            return true;
+        }
+    }
+    int  v;
+    if (ver == 0 || !songVersionSplit(latest, cardStem, sizeof(cardStem), &v)) {
+        strncpy(cardStem, stem, sizeof(cardStem) - 1);
+        cardStem[sizeof(cardStem) - 1] = '\0';
+    }
+    if (ver >= SONG_VERSION_MAX) {
+        Serial.printf("[CMD] save: '%s' already has %d versions — not saved\n", stem, ver);
+        return false;
+    }
+    char file[SRV_VFILE_MAX];
+    songVersionFile(cardStem, ver + 1, file, sizeof(file));
+    char path[48];
+    snprintf(path, sizeof(path), "%s/%s", SRV_SONGS_DIR, file);
+    if (SD.exists(path)) {
+        Serial.printf("[CMD] save: '%s' is already there — not writing over it\n", path);
+        return false;
+    }
+    return writeSongVerified(path, song);
 }
 
 // ── Send full instruments array as HEADER + N×BODY over MagiLink ───────────
@@ -1726,8 +1870,20 @@ static void finaliseMagiLinkRestore() {
     }
     path[sizeof(path) - 1] = '\0';
 
+    // srvActiveName belongs to the loop task; this is an unlocked read of it.
+    // Worst case (a load or save renaming the active song at this very moment)
+    // is one missed or one needless reload.  The loop task re-checks that a
+    // song is still active before reloading.
+    char rStem[SRV_STEM_MAX], aStem[SRV_STEM_MAX];
+    int  rVer, aVer;
+    bool activeSong = !sMagiRestoreIsInstruments &&
+                      songVersionSplit(sMagiRestoreName, rStem, sizeof(rStem), &rVer) &&
+                      songVersionSplit(srvActiveName, aStem, sizeof(aStem), &aVer) &&
+                      strcasecmp(rStem, aStem) == 0;
+
     bool renamed    = false;
     bool removedOld = false;
+    bool reload     = false;   // the restored file is the version the active song loads
     {
         SdLock _;
         if (sMagiRestoreWriteOk) {
@@ -1735,6 +1891,7 @@ static void finaliseMagiLinkRestore() {
             renamed = SD.rename(SRV_RESTORE_TMP, path);
         }
         if (!renamed) SD.remove(SRV_RESTORE_TMP);
+        reload = renamed && activeSong && srvSongLatestLocked(rStem, nullptr, 0) == rVer;
     }
     if (!renamed) {
         Serial.printf("[CMD] restore FAILED '%s' (%u bytes) — %s\n",
@@ -1753,12 +1910,7 @@ static void finaliseMagiLinkRestore() {
         sRestoreSamplesPending = true;
     } else {
         sSongListDirty = true;
-        // srvActiveName belongs to the loop task; this is an unlocked read of
-        // it.  Worst case (a load or save renaming the active song at this
-        // very moment) is one missed or one needless reload.  The loop task
-        // re-checks that a song is still active before reloading.
-        if (strcmp(sMagiRestoreName, srvActiveName) == 0)
-            sRestoreSongReloadPending = true;
+        if (reload) sRestoreSongReloadPending = true;
     }
 }
 
@@ -2161,21 +2313,32 @@ static void finaliseSaveActive(const char* saveName, bool isAutosave, bool repla
         return;
     }
     crashSetPhase(CP_AUTOSAVE);
-    // Autosave goes to /autosave/; explicit Save goes to /songs/ AND wipes the
-    // matching /autosave/ draft (it's now superseded by the committed file).
-    // Drafts are never auto-recovered on boot — see the autosave-policy note.
-    const char* dir = isAutosave ? SRV_AUTOSAVE_DIR : SRV_SONGS_DIR;
-    char path[48];
-    snprintf(path, sizeof(path), "%s/%s.mgt", dir, saveName);
+    // Autosave writes over its draft in /autosave/.  An explicit save writes
+    // the song's next version into /songs/ — never over a file, see
+    // song_versions.h — and wipes the draft.  Drafts are never auto-recovered
+    // on boot — see the autosave-policy note.
+    char stem[SRV_STEM_MAX] = {};
+    char base[SRV_FNAME_MAX] = {};
+    if (!isAutosave) {
+        char file[SRV_VFILE_MAX];
+        int  ver;
+        snprintf(file, sizeof(file), "%s.mgt", saveName);
+        if (!songVersionSplit(file, stem, sizeof(stem), &ver)) {
+            Serial.printf("[CMD] save-active: '%s' is not a song name — ignoring\n", saveName);
+            crashSetPhase(CP_IDLE);
+            sendSaveResult(saveName, false, false);
+            return;
+        }
+        songVersionFile(stem, 1, base, sizeof(base));
+    }
     if (!isAutosave && !replace) {
         // A SAVE AS onto another song's name: refuse, so the client can ask
-        // before replacing it.  The song's own file is just a save.
-        char fn[SRV_FNAME_MAX + 8];
-        snprintf(fn, sizeof(fn), "%s.mgt", saveName);
+        // first (confirmed, it becomes that song's next version).  The song's
+        // own name is just a save.
         bool taken;
-        { SdLock _; taken = strcasecmp(fn, srvActiveName) != 0 && SD.exists(path); }
+        { SdLock _; taken = strcasecmp(base, srvActiveName) != 0 && srvSongLatestLocked(stem, nullptr, 0) > 0; }
         if (taken) {
-            Serial.printf("[CMD] save-active: '%s' exists - asking the client\n", path);
+            Serial.printf("[CMD] save-active: '%s' exists - asking the client\n", base);
             crashSetPhase(CP_IDLE);
             sendSaveResult(saveName, false, false, true);
             return;
@@ -2185,27 +2348,28 @@ static void finaliseSaveActive(const char* saveName, bool isAutosave, bool repla
     bool saved;
     {
         SdLock _;
-        saved = writeSongVerified(path, song);
-        if (saved && !isAutosave) {
+        char autopath[48];
+        snprintf(autopath, sizeof(autopath), "%s/%s.mgt", SRV_AUTOSAVE_DIR, saveName);
+        if (isAutosave) {
+            saved = writeSongVerified(autopath, song);
+        } else {
+            saved = writeSongNewVersion(stem, song);
             // Explicit save committed — any pending autosave draft is now redundant.
-            char autopath[48];
-            snprintf(autopath, sizeof(autopath), "%s/%s.mgt",
-                     SRV_AUTOSAVE_DIR, saveName);
-            if (SD.exists(autopath)) {
+            if (saved && SD.exists(autopath)) {
                 SD.remove(autopath);
                 Serial.printf("[CMD] cleared autosave '%s'\n", autopath);
             }
         }
     }
     if (!saved) {
-        Serial.printf("[CMD] save-active: verify failed '%s'\n", path);
+        Serial.printf("[CMD] save-active: '%s' not saved\n", saveName);
     } else if (!isAutosave) {
-        snprintf(srvActiveName, sizeof(srvActiveName), "%s.mgt", saveName);
+        strcpy(srvActiveName, base);
         srvActiveDirty = false;
-        // A name the on-screen list doesn't have yet is a new file.
+        // A name the on-screen list doesn't have yet is a new song.
         bool listed = false;
         for (int i = 0; i < numSongs && !listed; i++)
-            listed = (strcasecmp(songNames[i], saveName) == 0);
+            listed = (strcasecmp(songNames[i], stem) == 0);
         if (!listed) sSongListDirty = true;
     }
     crashSetPhase(CP_IDLE);   // autosave/save complete (or failed)
@@ -2262,19 +2426,21 @@ static void finaliseMagiLinkSongSave() {
     srvHasActive    = true;  gSamplePreloadDirty = true;
 
     if (sMagiSaveName[0] != '\0') {
-        char path[48];
-        snprintf(path, sizeof(path), "%s/%s.mgt", SRV_SONGS_DIR, sMagiSaveName);
-        bool saved;
-        {
+        char file[SRV_VFILE_MAX];
+        char stem[SRV_STEM_MAX];
+        int  ver;
+        snprintf(file, sizeof(file), "%s.mgt", sMagiSaveName);
+        bool saved = false;
+        if (songVersionSplit(file, stem, sizeof(stem), &ver)) {
             SdLock _;
-            saved = writeSongVerified(path, song);
+            saved = writeSongNewVersion(stem, song);
         }
         srvActiveDirty = !saved;
         if (saved) {
-            snprintf(srvActiveName, sizeof(srvActiveName), "%s.mgt", sMagiSaveName);
+            songVersionFile(stem, 1, srvActiveName, sizeof(srvActiveName));
             sSongListDirty = true;
         } else {
-            Serial.printf("[CMD] save: verify failed '%s'\n", path);
+            Serial.printf("[CMD] save: '%s' not saved\n", sMagiSaveName);
         }
         sendSaveResult(sMagiSaveName, false, saved);   // SdLock released above
     } else {
@@ -2563,14 +2729,11 @@ static void reloadActiveSongFromSD() {
     char name[SRV_FNAME_MAX];
     strncpy(name, srvActiveName, sizeof(name) - 1);
     name[sizeof(name) - 1] = '\0';
-    char path[48];
-    snprintf(path, sizeof(path), "%s/%s", SRV_SONGS_DIR, name);
-
     bool    activeKept = true;
-    uint8_t fail = srvLoadSongFile(path, name, &activeKept);
+    uint8_t fail = srvLoadSongFile(name, 0, &activeKept);
     if (fail) {
         Serial.printf("[CMD] reload: load failed '%s' (reason %u) — %s\n",
-                      path, (unsigned)fail,
+                      name, (unsigned)fail,
                       activeKept ? "song in memory kept" : "active song LOST");
         if (!activeKept) sendNoSongToClient();   // the in-place read wiped it — say so
         return;
@@ -2580,7 +2743,7 @@ static void reloadActiveSongFromSD() {
     // every other load does.
     sequencerReset();
     sequencerSendPatchesNow();
-    Serial.printf("[CMD] reloaded active song '%s' %u bytes\n", path, (unsigned)srvActiveBufLen);
+    Serial.printf("[CMD] reloaded active song '%s' %u bytes\n", name, (unsigned)srvActiveBufLen);
 
     // Tiny changed-event via the kick socket; the client pulls the song
     // with MSG_ACTIVE_SONG_REQ when it is ready.  Fire-and-forget: if the
@@ -2641,6 +2804,7 @@ static void sendActiveSongToClient() {
     pixelpostAudioHold(false);
     Serial.printf("[CMD] song push: %u bytes (%s)\n",
                   (unsigned)srvActiveBufLen, ok ? "OK" : "FAIL");
+    ramLog("song out");
 }
 
 // ── Run one queued note edit (loop task) ──────────────────────────────────────
@@ -2694,7 +2858,7 @@ static void runSongOp(uint8_t slot) {
         // song the client just pushed to us via the setlist.  Only when
         // the load actually took — a failed one leaves the previous song
         // active and playing, and must not reset it.
-        if (sendSongDataByName(op.name)) {
+        if (sendSongDataByName(op.name, (uint16_t)(op.a | op.b << 8))) {
             Serial.printf("[STOPSRC] load-by-name '%s' t=%lu\n",
                           op.name, millis());
             sequencerStop();
@@ -2702,7 +2866,7 @@ static void runSongOp(uint8_t slot) {
             sequencerSendPatchesNow();   // patches up before the first note
             int matchIdx = -1;
             for (int i = 0; i < numSongs; i++) {
-                if (strcmp(songNames[i], op.name) == 0) {
+                if (strcasecmp(songNames[i], op.name) == 0) {
                     matchIdx = i;
                     break;
                 }
@@ -2764,26 +2928,36 @@ static void runSongOp(uint8_t slot) {
         break;
 
     case OP_DELETE: {
-        char path[48];
-        snprintf(path, sizeof(path), "%s/%s.mgt", SRV_SONGS_DIR, op.name);
+        // The name comes bare or as "<name>.mgt".
+        char file[SRV_VFILE_MAX];
+        char stem[SRV_STEM_MAX];
+        int  ver;
+        size_t n = strlen(op.name);
+        bool hasExt = n > 4 && strcasecmp(op.name + n - 4, ".mgt") == 0;
+        snprintf(file, sizeof(file), "%s%s", op.name, hasExt ? "" : ".mgt");
+        if (!songVersionSplit(file, stem, sizeof(stem), &ver)) {
+            Serial.printf("[CMD] delete: '%s' is not a song name\n", op.name);
+            break;
+        }
         {
             SdLock _;
-            if (SD.exists(path)) {
-                SD.remove(path);
-                Serial.printf("[CMD] deleted '%s'\n", path);
-            } else {
-                snprintf(path, sizeof(path), "%s/%s", SRV_SONGS_DIR, op.name);
-                if (SD.exists(path)) {
-                    SD.remove(path);
-                    Serial.printf("[CMD] deleted '%s'\n", path);
+            // Every version goes: deleting only the latest would leave the
+            // song in the list, showing the version before.
+            char path[48];
+            while (srvSongLatestLocked(stem, file, sizeof(file)) > 0) {
+                snprintf(path, sizeof(path), "%s/%s", SRV_SONGS_DIR, file);
+                if (!SD.remove(path)) {
+                    Serial.printf("[CMD] delete: can't remove '%s'\n", path);
+                    break;
                 }
+                Serial.printf("[CMD] deleted '%s'\n", path);
             }
             // Also wipe any matching autosave draft, so no copy of the song
             // we just deleted is left on the card.  (Drafts are never loaded
             // automatically — see the autosave-policy note.)
             char autopath[48];
             snprintf(autopath, sizeof(autopath), "%s/%s.mgt",
-                     SRV_AUTOSAVE_DIR, op.name);
+                     SRV_AUTOSAVE_DIR, stem);
             if (SD.exists(autopath)) {
                 SD.remove(autopath);
                 Serial.printf("[CMD] deleted autosave '%s'\n", autopath);
@@ -2794,7 +2968,7 @@ static void runSongOp(uint8_t slot) {
         // save or restore can't be matched against a file that is gone), the
         // client told, the highlight on the OFF row.
         char expectedActive[SRV_FNAME_MAX];
-        snprintf(expectedActive, sizeof(expectedActive), "%s.mgt", op.name);
+        songVersionFile(stem, 1, expectedActive, sizeof(expectedActive));
         if (srvHasActive && strcasecmp(expectedActive, srvActiveName) == 0) {
             Serial.printf("[STOPSRC] deleted the active song '%s' t=%lu\n",
                           expectedActive, millis());
@@ -2805,6 +2979,10 @@ static void runSongOp(uint8_t slot) {
         sSongListDirty = true;
         break;
     }
+
+    case OP_VERSIONS:
+        sendSongVersions(op.name);
+        break;
 
     case OP_PATCH: {
         MsgSetSongData m;
@@ -3015,12 +3193,32 @@ static void aiTick() {
 // A client swapped organ sound and wants its settings.
 static volatile bool sOrganSoundReply = false;
 
+#ifdef LINK_TEST_SCREEN
+// Why the bench link test may not start now (it ends in a restart), or null.
+const char* linkTestBlocked() {
+    if (sequencerIsRunning()) return "stop the sequencer first";
+    if (srvActiveDirty)       return "save the song first (it restarts)";
+    return nullptr;
+}
+#endif
+
 // Debug: a 'D' on the USB serial prints the active song in its text form (the
 // one the AI reads), plus the settings that form leaves out — to rebuild the
 // song in a host test.  Runs on the loop task, so no song op is mid-way.
 static void serialSongDumpTick() {
     if (!Serial.available()) return;
     int c = Serial.read();
+#ifdef LINK_TEST_SCREEN
+    if (c == 'L') {                        // the FM-1 USB-C link test (link_test.cpp)
+        const char* why = linkTestBlocked();
+        if (why)                   Serial.printf("[LINK] %s\n", why);
+        else if (!linkTestArm())   Serial.println("[LINK] already armed");
+        else Serial.println("[LINK] armed. Unplug the computer from the CoreS3 (and from the FM-1), then join "
+                            "the two with a USB-C cable. Starts once the computer is gone, runs 72 s, then "
+                            "the CoreS3 restarts. Disarms itself after 2 min.");
+        return;
+    }
+#endif
     if (c != 'D' || !srvHasActive || !srvActiveBuf) return;
     const Song* song = (const Song*)(srvActiveBuf + sizeof(SongFileHeader));
     const size_t cap = 160 * 1024;
@@ -3034,6 +3232,60 @@ static void serialSongDumpTick() {
     Serial.write((const uint8_t*)t.p, t.len);
     Serial.printf("\n[DUMP] end%s\n", ok ? "" : " (TRUNCATED)");
     heap_caps_free(t.p);
+}
+
+// ── The server editing the song itself (the FM-1's panel, over its USB-C link) ─
+// As a client's edit would be applied (the song goes unsaved, a BPM goes live),
+// and the client is told (MSG_SONG_EDIT) so its copy keeps up.
+static void srvSongEdit(uint16_t offset, const void* bytes, uint8_t len) {
+    if (len == 0 || len > SONG_EDIT_MAX) return;
+    MsgSetSongData m;
+    m.offset  = offset;
+    m.dataLen = len;
+    memcpy(m.data, bytes, len);
+    applySongPatch(&m);
+    MsgSongEdit e;
+    e.offset  = offset;
+    e.dataLen = len;
+    memcpy(e.data, bytes, len);
+    gMagiLink.acquireMutex();
+    gMagiLink.send(&e, sizeof(e));
+    gMagiLink.releaseMutex();
+}
+
+// A sound picked there: every column on that MIDI channel takes it — columns
+// sharing a channel share its sound (the client's ColumnEditor keeps them so).
+static_assert(offsetof(ColumnSettings, program) == offsetof(ColumnSettings, bankMSB) + 1,
+              "bankMSB and program patched as one 2-byte run");
+
+static void setColumnProgram(int col, uint8_t bank, uint8_t prog) {
+    const Song* s = reinterpret_cast<const Song*>(srvActiveBuf + SRV_HDR_SIZE);
+    const ColumnSettings& cs = s->columns[col];
+    if (cs.bankMSB == bank && cs.program == prog) return;
+    const uint8_t v[2] = { bank, prog };
+    srvSongEdit((uint16_t)(offsetof(Song, columns) + col * sizeof(ColumnSettings) +
+                           offsetof(ColumnSettings, bankMSB)), v, 2);
+    debugPrintf("[FM1] panel sound: col %d bank %u prog %u\n", col, bank, prog);
+}
+
+// A tempo set there: the song's BPM, inside its MIN / MAX as SongConfigPage
+// keeps it — and live at once even when the song already has that BPM.
+static void applyFm1Tempo(uint16_t bpm) {
+    if (!srvHasActive) return;
+    const Song* s = reinterpret_cast<const Song*>(srvActiveBuf + SRV_HDR_SIZE);
+    if (bpm < s->minBPM) bpm = s->minBPM;
+    if (bpm > s->maxBPM) bpm = s->maxBPM;
+    if (bpm == 0) return;
+    if (bpm != s->bpm) srvSongEdit((uint16_t)offsetof(Song, bpm), &bpm, sizeof bpm);
+    else               sequencerSetBPM(bpm);
+    debugPrintf("[FM1] panel tempo: %u BPM\n", bpm);
+}
+
+static void applyFm1Patch(uint8_t ch, uint8_t bank, uint8_t prog) {
+    if (!srvHasActive) return;
+    const Song* s = reinterpret_cast<const Song*>(srvActiveBuf + SRV_HDR_SIZE);
+    for (int col = 1; col < MAX_COLUMNS; col++)
+        if (s->columns[col].midiChannel == ch + 1) setColumnProgram(col, bank, prog);
 }
 
 void commandsTick() {
@@ -3051,6 +3303,7 @@ void commandsTick() {
         gMagiLink.send(&m, sizeof(m));
         gMagiLink.releaseMutex();
     }
+
 
     // Note edits and song operations, merged into the order they arrived.
     // An operation can take a second (SD read + 35 KB stream); anything that
@@ -3072,6 +3325,16 @@ void commandsTick() {
             runSongOp(sSongOpTail & (SONG_OP_Q_LEN - 1));
             sSongOpTail++;                                // only now is it "done"
         }
+    }
+
+    // Sounds and tempo set on the FM-1's panel (off the USB-C link) — once no
+    // load / save is queued and no client push is on its way (its commit would
+    // overwrite them), so they land in the song that is playing.
+    if (sSongOpTail == sSongOpHead && !sPushPhaseArmed && !sPushCommitPending) {
+        uint8_t ch, b, p;
+        while (sequencerTakeFm1Patch(&ch, &b, &p)) applyFm1Patch(ch, b, p);
+        uint16_t bpm;
+        if (fm1LinkTakeTempo(&bpm)) applyFm1Tempo(bpm);
     }
     if (sSongListDirty) {
         sSongListDirty = false;
@@ -3389,7 +3652,16 @@ void handleCommand(MagiMsgType type, const uint8_t* data, int len) {
             if (len < (int)sizeof(MsgSongLoadNameReq)) return;
             {
                 const MsgSongLoadNameReq* req = (const MsgSongLoadNameReq*)data;
-                songOpPush(OP_LOAD_NAME, req->name, sizeof(req->name) - 1, 0, 0);
+                songOpPush(OP_LOAD_NAME, req->name, sizeof(req->name) - 1,
+                           (uint8_t)req->version, (uint8_t)(req->version >> 8));
+            }
+            break;
+
+        case MSG_SONG_VERSIONS_REQ:
+            if (len < (int)sizeof(MsgSongVersionsReq)) return;
+            {
+                const MsgSongVersionsReq* req = (const MsgSongVersionsReq*)data;
+                songOpPush(OP_VERSIONS, req->name, sizeof(req->name) - 1, 0, 0);
             }
             break;
 

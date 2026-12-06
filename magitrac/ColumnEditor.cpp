@@ -650,6 +650,16 @@ void ColumnEditor::adjustField(int field, int delta) {
     _patchPending = true;
 }
 
+// The server changed this column's bank / program (a sound picked on the
+// FM-1's panel): redraw them, unless an overlay has the screen.
+void ColumnEditor::refreshProgram() {
+    if (_picking || _pickingSample || _naming || _action != Action::NONE) return;
+    drawFieldRow(1);
+    drawFieldRow(2);
+    drawHeader();
+    _d.paintLater();
+}
+
 // A MIDI channel plays one preset at a time, so every column on the edited
 // column's channel takes its bank and program.
 void ColumnEditor::syncSharedPreset() {

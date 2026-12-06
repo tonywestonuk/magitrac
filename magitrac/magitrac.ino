@@ -965,6 +965,27 @@ void loop() {
         needsFullRedraw = true;
     }
 
+    // ── The server's own song edits: a sound / tempo set on the FM-1's panel ───
+    // (its copy has them already).  Held while a song is on its way, which
+    // would otherwise overwrite them.
+    if (gServerPairing.browseState() != BrowseState::WAITING_SONG &&
+        gServerPairing.browseState() != BrowseState::SONG_READY) {
+        MsgSongEdit se;
+        while (gServerPairing.takeSongEdit(se)) {
+            if (se.dataLen == 0 || se.dataLen > SONG_EDIT_MAX ||
+                (uint32_t)se.offset + se.dataLen > sizeof(Song)) continue;
+            memcpy((uint8_t*)&song + se.offset, se.data, se.dataLen);
+            markSongDirty();
+            const uint32_t lo = se.offset, hi = lo + se.dataLen;
+            if (columnEditorOpen) {
+                uint32_t c0 = offsetof(Song, columns) + columnEditor.editCol() * sizeof(ColumnSettings);
+                if (lo < c0 + sizeof(ColumnSettings) && hi > c0) columnEditor.refreshProgram();
+            }
+            if (songConfigPageOpen && lo < offsetof(Song, bpm) + sizeof(song.bpm) && hi > offsetof(Song, bpm))
+                songConfigPage.refreshBpm();
+        }
+    }
+
     // ── Backup/Restore page ─────────────────────────────────────────────────
     if (backupRestorePageOpen && backupRestorePage) {
         if (backupRestorePage->poll()) {

@@ -22,7 +22,10 @@
 #include "mic_echo_test.h"
 #include "mic_hold_test.h"
 #include "freq_resp_test.h"
+#include "link_test.h"
 #include "sample_record.h"
+#include "fireworks_sound.h"
+#include <pp_fireworks.h>
 
 // Diagnostic: when defined, setup() runs a record / play loop on the codec
 // forever instead of booting normally.  Confirms the mic is hearing what we
@@ -39,6 +42,10 @@
 // frequency response (freq_resp_test.cpp; analysis in tools/freq_resp/).
 // Leave commented for live.
 // #define FREQ_RESP_TEST
+
+// Bench: boot into the FM-1 USB-C link test screen (link_test.cpp) and take
+// 'L' on the serial.  START sends, CLOSE (or the bezel) carries on as normal.
+// #define LINK_TEST_SCREEN
 #include "hal/uart_ll.h"
 #include "esp_wifi.h"
 #include "esp_mac.h"
@@ -1495,6 +1502,7 @@ void setup() {
     gMagiLink.registerCallback(MSG_NOTE_SET,        controlCb, nullptr);
     gMagiLink.registerCallback(MSG_NOTE_AUDITION,   controlCb, nullptr);
     gMagiLink.registerCallback(MSG_SONG_LOAD_NAME,  controlCb, nullptr);
+    gMagiLink.registerCallback(MSG_SONG_VERSIONS_REQ, controlCb, nullptr);
     gMagiLink.registerCallback(MSG_ACTIVE_SONG_REQ, controlCb, nullptr);
     gMagiLink.registerCallback(MSG_SONG_LIST_REQ,    controlCb, nullptr);
     gMagiLink.registerCallback(MSG_SONG_LOAD_REQ,    controlCb, nullptr);
@@ -1992,12 +2000,167 @@ static bool recScreenTick(bool anyTouch) {
     return true;
 }
 
+#ifdef LINK_TEST_SCREEN
+// The link test's bench screen: up at boot, over everything until CLOSE.
+// START needs no computer: the FM-1 on the USB-C lead, its MIDI cable in.
+static bool     gLinkShown      = true;
+static bool     gLinkStarted    = false;   // the first pass has set the screen up
+static bool     gLinkIgnore     = false;   // a finger already down: wait for it to lift
+static uint8_t  gLinkTapped     = 0;       // 1 START, 2 CLOSE / STOP: acts on release
+static uint8_t  gLinkDrawnState = 0xFF;
+static uint8_t  gLinkDrawnBaud  = 0xFF;
+static uint32_t gLinkDrawnSecs  = 0xFFFFFFFF;
+static const RecBox LINK_START = { 10, 140, 220, 80 };
+static const RecBox LINK_CLOSE = { 10, 230, 220, 44 };
+
+static void drawLinkScreen(uint8_t st) {
+    lcd.fillRect(0, 0, 240, UI_HEADER_H, COL_HDR);
+    lcd.setTextColor(TFT_WHITE, COL_HDR);
+    lcd.setTextSize(2);
+    lcd.setCursor(8, (UI_HEADER_H - 16) / 2);
+    lcd.print("Link test");
+    lcd.fillRect(0, UI_HEADER_H, 240, UI_SCR_H - UI_HEADER_H, COL_BG);
+    if (st == LINK_TEST_IDLE) {
+        recCentred("FM-1 USB-C link", 52, 2, TFT_WHITE, COL_BG);
+        recCentred("USB-C lead CoreS3 <-> FM-1,", 82, 1, TFT_LIGHTGREY, COL_BG);
+        recCentred("MIDI cable in, FM-1 on.", 96, 1, TFT_LIGHTGREY, COL_BG);
+        recCentred("72 s, then this restarts.", 110, 1, TFT_LIGHTGREY, COL_BG);
+        recButton(LINK_START, "START", 3, COL_REC_KEEP, "then watch the FM-1");
+        recButton(LINK_CLOSE, "CLOSE", 2, COL_REC_BTN);
+    } else if (st == LINK_TEST_WAIT_HOST) {
+        recCentred("UNPLUG THE", 90, 3, TFT_WHITE, COL_BG);
+        recCentred("COMPUTER", 124, 3, TFT_WHITE, COL_BG);
+        recCentred("it starts once it's gone", 170, 1, TFT_LIGHTGREY, COL_BG);
+        recButton(LINK_CLOSE, "STOP", 2, COL_REC_BTN);
+    } else {
+        bool done = (st == LINK_TEST_DONE);
+        recCentred(done ? "DONE" : "SENDING", 46, 2, done ? TFT_GREEN : TFT_WHITE, COL_BG);
+        recCentred("back from the FM-1 (D-):", 96, 1, TFT_LIGHTGREY, COL_BG);   // the rest: the tick's
+        recButton(LINK_CLOSE, done ? "RESTART" : "STOP", 2, COL_REC_BTN);
+    }
+}
+
+// The FM-1's frames per baud: all good ones big, then per pad set-up + errors.
+static void drawLinkBack() {
+    static const char* const BN[3] = { "1M", "2M", "4M" };
+    char buf[40];
+    for (int b = 0; b < 3; b++) {
+        int y = 110 + b * 38;
+        uint32_t a = linkTestBackGood(b, 0), s = linkTestBackGood(b, 1);
+        uint32_t bad = linkTestBackBad(b), lost = linkTestBackLost(b);
+        lcd.fillRect(0, y, 240, 32, COL_BG);
+        snprintf(buf, sizeof(buf), "%s %lu", BN[b], (unsigned long)(a + s));
+        recCentred(buf, y, 2, (a + s) ? TFT_WHITE : TFT_DARKGREY, COL_BG);
+        snprintf(buf, sizeof(buf), "A %lu  B %lu  bad %lu lost %lu", (unsigned long)a,
+                 (unsigned long)s, (unsigned long)bad, (unsigned long)lost);
+        recCentred(buf, y + 20, 1, (bad || lost) ? TFT_YELLOW : TFT_LIGHTGREY, COL_BG);
+    }
+}
+
+static void linkScreenClose(bool anyTouch) {
+    gLinkShown = false;
+    gTempoExitLatched = anyTouch;        // a finger still down taps nothing underneath
+    gLastInputMs = millis();
+    gBezel.reset();
+    _touchDown = false;
+    _dragMoved = false;
+    gLastBPM   = 0;
+    drawScreen();
+}
+
+// Loop task, each pass.  True while the screen owns the pass.
+static bool linkScreenTick(bool anyTouch) {
+    if (!gLinkShown) return false;
+    gLastInputMs = millis();             // no screensaver over it
+    if (!gLinkStarted) {
+        gLinkStarted = true;
+        gTempoMode   = false;
+        gLinkIgnore  = anyTouch;
+        gBezel.reset();
+    }
+    uint8_t st = linkTestState();
+    auto& t = M5.Touch.getDetail();
+    bool pressed = t.isPressed();
+    if (gLinkIgnore) {
+        gBezel.reset();
+        if (!pressed) gLinkIgnore = false;
+    } else if (gLinkTapped) {
+        gBezel.reset();
+        if (!pressed) {
+            uint8_t h = gLinkTapped;
+            gLinkTapped = 0;
+            if (h == 1 && st == LINK_TEST_IDLE) {
+                if (const char* why = linkTestBlocked()) {
+                    lcd.fillRect(0, 122, 240, 12, COL_BG);
+                    recCentred(why, 124, 1, TFT_ORANGE, COL_BG);
+                } else {
+                    linkTestArm();
+                }
+            } else if (h == 2) {
+                if (st == LINK_TEST_IDLE) { linkScreenClose(false); return true; }
+                esp_restart();           // STOP / RESTART: the pins come back as at power-on
+            }
+        }
+    } else {
+        if (st == LINK_TEST_IDLE && gBezel.poll()) { linkScreenClose(anyTouch); return true; }
+        if (pressed && !gBezel.isDown() && t.y < UI_SCR_H - UI_FOOTER_H) {
+            if (st == LINK_TEST_IDLE && recIn(LINK_START, t.x, t.y)) gLinkTapped = 1;
+            else if (recIn(LINK_CLOSE, t.x, t.y))                   gLinkTapped = 2;
+            else                                                     gLinkIgnore = true;
+        }
+    }
+    st = linkTestState();
+    if (st != gLinkDrawnState) {
+        gLinkDrawnState = st;
+        gLinkDrawnBaud  = 0xFF;
+        gLinkDrawnSecs  = 0xFFFFFFFF;
+        drawLinkScreen(st);
+    }
+    if (st == LINK_TEST_RUNNING || st == LINK_TEST_DONE) {
+        uint8_t  b = linkTestBaudCode();
+        uint32_t s = linkTestSecondsLeft();
+        if (st == LINK_TEST_RUNNING && (b != gLinkDrawnBaud || s != gLinkDrawnSecs)) {
+            gLinkDrawnBaud = b;
+            gLinkDrawnSecs = s;
+            char buf[24];
+            lcd.fillRect(0, 68, 240, 20, COL_BG);
+            snprintf(buf, sizeof(buf), "%u Mbaud  %lu s", b >= 3 ? 4u : (unsigned)b, (unsigned long)s);
+            recCentred(buf, 70, 2, TFT_CYAN, COL_BG);
+        }
+        static uint32_t backAt = 0;      // the counts, 4 times a second
+        if (millis() - backAt >= 250) {
+            backAt = millis();
+            drawLinkBack();
+        }
+    }
+    return true;
+}
+#endif
+
 void loop() {
     M5.update();   // drives BtnA/B/C touch-zone state machines
     crashMarkAlive();   // heartbeat → approximate uptime-before-crash
+    {   // each new internal-RAM low (by 1 KB), stamped next to what caused it
+        static size_t sLastLow = SIZE_MAX;
+        size_t low = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+        if (low + 1024 < sLastLow) { sLastLow = low; ramLog("new low"); }
+    }
 
     pairingLoop();
     commandsTick();
+    fireworksSoundTick();
+
+    {   // The FM-1's MIDI setup at power-on.  Switched on together, it may
+        // still be booting when we are, so it goes out a few times; the FM-1
+        // only shows and saves a change.
+        static const uint32_t kAfterMs[] = { 2000, 6000, 15000 };
+        static uint32_t sFirstLoopMs = millis();
+        static uint8_t  sSent = 0;
+        if (sSent < 3 && millis() - sFirstLoopMs >= kAfterMs[sSent]) {
+            sSent++;
+            sequencerSendFm1SetupNow();
+        }
+    }
 
     if (sPosNotify.dirty && pairingIsConnected()) {
         sPosNotify.dirty = false;
@@ -2115,6 +2278,9 @@ void loop() {
     // full redraw and the screensaver: it sits over both (a redraw asked for
     // meanwhile waits until it goes).
     if (!pairingIsActive() && recScreenTick(anyTouch)) return;
+#ifdef LINK_TEST_SCREEN
+    if (!pairingIsActive() && linkScreenTick(anyTouch)) return;
+#endif
 
     if (needsFullRedraw) {
         needsFullRedraw = false;

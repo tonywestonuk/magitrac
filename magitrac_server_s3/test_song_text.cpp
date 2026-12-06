@@ -73,6 +73,7 @@ static Song* sampleSong() {
     s->patterns[2].length = 64; s->patterns[2].blockEndNav = NAV_RNT;
     s->organ.flags = 1; s->organ.bars[0] = 8;          // not in the text: kept from base
     strcpy(s->perfPads[0].name, "GO");
+    strcpy(s->perfPads[2].name, "CHORUS"); s->perfPads[2].mode = 1;
 
     put(s, 0, 0, 0, makeNote(0, 4), VEL_DEFAULT, EFFECT_WAIT);
     put(s, 0, 4, 0, NOTE_ANY, VEL_DEFAULT, EFFECT_SYNC);
@@ -131,8 +132,10 @@ static void testRoundTrip() {
                 }
             }
     check(notes, "every cell identical");
-    check(b->organ.flags == 1 && b->organ.bars[0] == 8 && !strcmp(b->perfPads[0].name, "GO"),
-          "organ patch round-trips, perf pads kept from base");
+    check(b->organ.flags == 1 && b->organ.bars[0] == 8, "organ patch round-trips");
+    check(memcmp(b->perfPads, a->perfPads, sizeof(a->perfPads)) == 0, "performance pads round-trip");
+    check(strstr(t.p, "\nPAD 2 name=\"CHORUS\" mode=QUEUED\n") && !strstr(t.p, "\nPAD 1 "),
+          "PAD lines only for pads that aren't at their default");
     free(a); free(b); free(base); free(t.p);
 }
 
@@ -181,6 +184,8 @@ static void testModelReply() {
           out->patterns[0].inputNotes[0].switchTarget == 1, "KEY line");
     check(out->patterns[1].inputNotes[4].switchMode == BlockSwitch::STAY, "old keys cleared");
     check(out->organ.flags == 1, "organ kept");
+    check(!out->perfPads[0].name[0] && !out->perfPads[2].name[0] && out->perfPads[2].mode == 0,
+          "no PAD lines: the old song's pad names and modes are cleared");
     check(countNotes(out) == 6, "6 notes");
     free(base); free(out);
 }
@@ -278,6 +283,26 @@ static bool parseText(const char* body, const Song* base, Song* out, SongTextRes
     static char buf[2048];
     snprintf(buf, sizeof(buf), "MAGITRAC SONG 1\nSONG name=\"X\" bpm=120\nBLOCK 0 len=16\n%sEND\n", body);
     return songFromText(buf, strlen(buf), base, out, r);
+}
+
+static void testPads() {
+    printf("PAD lines\n");
+    Song* base = sampleSong();
+    Song* out  = (Song*)calloc(1, sizeof(Song));
+    SongTextResult r;
+    check(parseText("PAD 0 name=\"INTRO\" mode=QUEUED\nPAD 7 name=\"ENDING\" mode=immediate\n"
+                    "PAD 3 name=\"BREAKDOWN 123456\"\n", base, out, r) && r.skipped == 0,
+          "parses");
+    check(!strcmp(out->perfPads[0].name, "INTRO") && out->perfPads[0].mode == 1, "PAD 0 INTRO QUEUED");
+    check(!strcmp(out->perfPads[7].name, "ENDING") && out->perfPads[7].mode == 0, "PAD 7, mode in lower case");
+    check(!strcmp(out->perfPads[3].name, "BREAKDOWN 1") && out->perfPads[3].mode == 0,
+          "a long name is cut to 11 characters; no mode is IMMEDIATE");
+    check(!out->perfPads[2].name[0] && out->perfPads[2].mode == 0, "unlisted pads cleared");
+    check(parseText("PAD 1 name=\"VERSE\xE2\x80\x99S\"\n", base, out, r) && !strcmp(out->perfPads[1].name, "VERSES"),
+          "non-ASCII dropped from a name");
+    check(parseText("PAD 8 name=\"NINE\"\nPAD 1 mode=LATER name=\"X\"\n", base, out, r) && r.skipped == 2 &&
+          !out->perfPads[1].name[0], "pad past 7 and a bad mode are skipped");
+    free(base); free(out);
 }
 
 static void testOrgan() {
@@ -424,6 +449,7 @@ int main() {
     testInput();
     testFailures();
     testOrgan();
+    testPads();
     printf("\n%d passed, %d failed\n", sPass, sFail);
     return sFail ? 1 : 0;
 }

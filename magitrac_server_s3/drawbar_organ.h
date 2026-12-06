@@ -31,6 +31,10 @@ void organInit();
 // enabling so the WAV task isn't mid-write.
 void organSetActive(bool on);
 bool organActive();
+// The VOCODER sound is reading the mic.  The codec's mic side has one stream,
+// so any other reader (the mic task) must stand aside meanwhile, or each gets
+// fragments of it.
+bool organMicInUse();
 
 // Live note events — safe to call from the MIDI task.  Enqueued, applied by
 // the synth task.  velocity 0 on note-on is treated as note-off.  pan 0..127
