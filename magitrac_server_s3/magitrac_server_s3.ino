@@ -25,6 +25,8 @@
 #include "link_test.h"
 #include "sample_record.h"
 #include "fireworks_sound.h"
+#include "soundfonts.h"
+#include "sq80_serve.h"
 #include <pp_fireworks.h>
 
 // Diagnostic: when defined, setup() runs a record / play loop on the codec
@@ -1631,6 +1633,8 @@ void setup() {
     crashSetBootStep(BS_SAMPLE);
     samplePlayerInit();
     sampleManifestSync();
+    soundfontsInit();
+    sq80Init();
     crashSetBootStep(BS_SPECTRUM);
     spectrumInit();
     organInit();

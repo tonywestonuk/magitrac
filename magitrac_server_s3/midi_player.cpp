@@ -1796,6 +1796,44 @@ static bool seqForwardNote(uint8_t inCh, uint8_t note, uint8_t vel) {
     return true;
 }
 
+// FM-1 KEYS: REC lit on the FM-1 (its ALIVE says so, fm1_link.cpp) sends every
+// channel message from the keyboard (notes on any channel, CCs with the pedal
+// and the wheel, pitch bend, channel pressure) over the USB-C link to the
+// track selected there, and nothing happens here: no cue, no step entry, no
+// organ, no sample.  What it started it ends, after REC goes off too: a note's
+// off follows its on, a held pedal / mod wheel / bent wheel lets go there.
+// Program changes are not sent (a keyboard's patch change must not swap the
+// FM-1's sound).  The MIDI task's.
+static uint16_t seqKeysOn[128];   // per note, the MIDI-in channels whose note-on went to the FM-1
+static bool     seqKeysPedal = false, seqKeysMod = false, seqKeysBend = false;
+
+static bool seqKeysRoute(uint8_t st, uint8_t d1, uint8_t d2) {
+    uint8_t type = st & 0xF0;
+    uint16_t bit = (uint16_t)(1u << (st & 0x0F));
+    bool on = fm1LinkKeysOn();
+    d1 &= 0x7F;
+    if (type == 0x90 && d2) {
+        if (!on) return false;
+        seqKeysOn[d1] |= bit;
+    } else if (type == 0x80 || type == 0x90) {
+        if (!(seqKeysOn[d1] & bit)) return false;   // (its on played here)
+        seqKeysOn[d1] &= (uint16_t)~bit;
+    } else if (type == 0xB0) {
+        bool* held = d1 == 64 ? &seqKeysPedal : d1 == 1 ? &seqKeysMod : nullptr;
+        if (!on && !(held && *held)) return false;
+        if (held) *held = d1 == 64 ? d2 >= 64 : d2 != 0;
+    } else if (type == 0xE0) {
+        if (!on && !seqKeysBend) return false;
+        seqKeysBend = (d1 | d2 << 7) != 0x2000;
+    } else if (type == 0xD0) {
+        if (!on) return false;
+    } else {
+        return false;
+    }
+    fm1LinkKeys(st, d1, d2);                        // (the link gone: the FM-1 lets go of it all itself)
+    return true;
+}
+
 static void sequencerPollMidiInBody() {
     static uint8_t midiStatus = 0;
     static uint8_t midiByte1  = 0;
@@ -1821,6 +1859,7 @@ static void sequencerPollMidiInBody() {
             } else {
                 uint8_t velocity = b;
                 midiCount = 0;
+                if (seqKeysRoute(midiStatus, midiByte1, velocity)) continue;   // FM-1 KEYS
                 // Raw monitor first — sees every note on any channel (organ).
                 if (seqRawNoteCallback) seqRawNoteCallback(velocity > 0, midiByte1, velocity);
                 if (velocity == 0) seqSfxAudNoteOff(midiByte1);   // running-status note-off
@@ -1868,6 +1907,7 @@ static void sequencerPollMidiInBody() {
                 midiCount = 1;
             } else {
                 midiCount = 0;       // velocity byte — message complete
+                if (seqKeysRoute(midiStatus, midiByte1, b)) continue;   // FM-1 KEYS
                 if (seqRawNoteCallback) seqRawNoteCallback(false, midiByte1, 0);
                 if (seqForwardNoteOff(midiStatus & 0x0F, midiByte1)) continue;
                 if (sampleRecKeysNote(midiByte1, 0)) continue;   // ADD SAMPLE's take
@@ -1879,10 +1919,21 @@ static void sequencerPollMidiInBody() {
                 midiCount = 1;
             } else {
                 midiCount = 0;       // controller value — message complete
+                if (seqKeysRoute(midiStatus, midiByte1, b)) continue;   // FM-1 KEYS
                 // CC64 damper pedal → organ sustain (any channel; the synth
                 // ignores it unless it's active, so no gating needed here).
                 if (midiByte1 == 64) organSetSustain(b >= 64);
             }
+        } else if ((midiStatus & 0xF0) == 0xE0) {   // pitch bend: only FM-1 KEYS
+            if (midiCount == 0) {
+                midiByte1 = b;
+                midiCount = 1;
+            } else {
+                midiCount = 0;
+                seqKeysRoute(midiStatus, midiByte1, b);
+            }
+        } else if ((midiStatus & 0xF0) == 0xD0) {   // channel pressure: only FM-1 KEYS
+            seqKeysRoute(midiStatus, b, 0);
         }
     }
 }

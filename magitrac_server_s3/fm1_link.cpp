@@ -32,11 +32,25 @@
 // groups, low first.  Type 1 MIDI (to the FM-1): one whole message, status
 // with bit 7 clear (no running status), or 70 len bytes for one of our own
 // SysEx (7D 4D 47 ...).  Type 2 ALIVE from the FM-1 (version 1, state, its
-// channel mask in 3 7-bit groups), type 3 ALIVE from us (version, state).
+// channel mask in 3 7-bit groups, flags: bit 0 KEYS), type 3 ALIVE from us
+// (version, state).
 // Type 4 PATCH from the FM-1: a sound picked on its panel — channel (0-15),
 // bank, program, as a Program Change after CC32 would select it there.
 // Type 5 TEMPO from the FM-1: its tempo set on its panel, BPM in 2 7-bit
 // groups.  Ours carries the live tempo the other way (ALIVE, BPM after state).
+// Types 6 and 8-11, the SoundFonts on our card (soundfonts.cpp; the FM-1's side
+// is its sfont.c): 6 SFREQ from the FM-1 — PREP n id / GET offset length /
+// FILES f / NAMES n k; 8 SFSTAT, 9 SFDATA (96 image bytes packed 7 to 8),
+// 10 SFFILES (~5 file names a frame) and 11 SFNAMES (up to 4 names) from us.
+// Types 12-14, the SQ-80 engine's waves and programs (sq80_serve.cpp; the FM-1's
+// side is its sq80/): 12 SQREQ from the FM-1 — INFO / GET file offset length;
+// 13 SQINFO and 14 SQDATA (96 bytes packed 7 to 8, as SFDATA) from us.
+// Type 15 KEYS from us, while the FM-1's ALIVE says KEYS (its REC lit): one
+// channel message from our MIDI in (midi_player.cpp seqKeysRoute), as a MIDI
+// frame's, that the FM-1 plays on its selected track whatever its channel.  A
+// reply or a data frame goes out once a pass, only when the FIFO has room for
+// all of it: the MIDI task never waits on them, and a MIDI message behind one
+// waits at most the ~300 µs it takes to leave.
 // Each end takes only the other's types — a line the far
 // end isn't driving yet is only pulled up, and frames on its twisted-pair
 // partner can come back on it whole.  Proven both ways at 4 Mbaud by the link
@@ -47,6 +61,8 @@
 #include "link_test.h"
 #include "debug_log.h"
 #include "midi_player.h"
+#include "soundfonts.h"
+#include "sq80_serve.h"
 #include "driver/uart.h"
 #include "driver/gpio.h"
 #include "hal/uart_ll.h"
@@ -86,10 +102,11 @@ static bool     sConfigured = false;
 static uint32_t sGood = 0, sBad = 0, sEcho = 0, sSent = 0;
 static uint8_t  sFm1State   = 0;                  // from its last ALIVE
 static uint16_t sFm1Mask    = 0;
+static bool     sFm1Keys    = false;              // its ALIVE: KEYS (REC lit on the FM-1)
 static uint16_t sDivMask    = 0;                  // channels DIN doesn't get now
 static bool     sDivert     = false;              // the message in progress is one of them
 
-static uint8_t  sRx[64];
+static uint8_t  sRx[128];                         // (our own SFDATA / SQDATA can come back whole: an echo, not bad)
 static int      sRxN  = 0;
 static bool     sRxIn = false;
 
@@ -123,7 +140,7 @@ static uint16_t flCrc(const uint8_t* p, int n) {
 // One frame of type + payload.  The FIFO is 128 bytes and empties in 320 µs:
 // a wait for room is a few µs at most.
 static void flSend(const uint8_t* p, int n) {
-    uint8_t f[FL_SX_MAX + 10];
+    uint8_t f[128];                                // (n <= 123: SFDATA is 114, SQDATA 115)
     uint16_t c = flCrc(p, n);
     int k = 0;
     f[k++] = 0xF0;
@@ -144,6 +161,26 @@ static void flSend(const uint8_t* p, int n) {
     sSent++;
 }
 
+// A soundfont or SQ-80 answer, else the next frame of a GET: only if it fits in the FIFO now.
+static void flSfTick() {
+    static uint8_t pend[128];
+    static int     pendN = 0;
+    uart_dev_t* hw = flHw();
+    if (!pendN && !sfLinkReply(pend, &pendN)) sq80LinkReply(pend, &pendN);
+    if (pendN) {
+        if (uart_ll_get_txfifo_len(hw) >= (uint32_t)pendN + 5) {
+            flSend(pend, pendN);
+            pendN = 0;
+        }
+        return;
+    }
+    if (uart_ll_get_txfifo_len(hw) >= 115 + 5) {
+        uint8_t f[115];
+        int n;
+        if (sfLinkData(f, &n) || sq80LinkData(f, &n)) flSend(f, n);
+    }
+}
+
 static void flSendAlive(uint32_t now) {
     uint16_t bpm = sequencerCurrentBPM();
     const uint8_t a[] = { 3, FL_VERSION, (uint8_t)sState,
@@ -157,9 +194,20 @@ static void flRxFrame(uint32_t now) {
     int n = sRxN - 3;
     uint16_t c = flCrc(sRx, n);
     if (sRx[n] != (c & 0x7F) || sRx[n + 1] != ((c >> 7) & 0x7F) || sRx[n + 2] != (c >> 14)) { sBad++; return; }
-    if (sRx[0] == 1 || sRx[0] == 3) { sEcho++; return; }   // ours, coming back
+    if (sRx[0] == 1 || sRx[0] == 3 || (sRx[0] >= 8 && sRx[0] <= 11) || (sRx[0] >= 13 && sRx[0] <= 15)) {
+        sEcho++;                                          // ours, coming back
+        return;
+    }
     sGood++;
     sHeardMs  = now;
+    if (sRx[0] == 6) {
+        sfLinkRequest(sRx + 1, n - 1);
+        return;
+    }
+    if (sRx[0] == 12) {
+        sq80LinkRequest(sRx + 1, n - 1);
+        return;
+    }
     if (sRx[0] == 5) {
         if (n >= 3) {
             sTempoBpm = (uint16_t)(sRx[1] | sRx[2] << 7);
@@ -181,6 +229,12 @@ static void flRxFrame(uint32_t now) {
     if (sRx[0] != 2) return;                              // (types to come: heard, nothing more)
     sFm1State = n >= 3 ? sRx[2] : 0;
     sFm1Mask  = n >= 6 ? (uint16_t)(sRx[3] | sRx[4] << 7 | sRx[5] << 14) : 0;
+    bool keys = n >= 7 && (sRx[6] & 1);
+    if (keys != sFm1Keys) {
+        sFm1Keys = keys;
+        debugPrintf("[FM1LINK] KEYS %s: the keyboard plays %s\n", keys ? "on" : "off",
+                    keys ? "the FM-1's selected track" : "the server again");
+    }
     if (sState == FL_LISTEN) {
         sState     = FL_WAIT_DIN;
         sDinBusyMs = now;
@@ -329,8 +383,17 @@ bool fm1LinkTick(bool dinIdle) {
                         (unsigned)sSent, (unsigned)sGood, (unsigned)sBad, (unsigned)sEcho);
         } else if (now - sAliveMs >= FL_ALIVE_MS) {
             flSendAlive(now);
+        } else {
+            flSfTick();
         }
         break;
+    }
+
+    static bool sWasUp = false;
+    if ((sState == FL_UP) != sWasUp) {
+        sWasUp = sState == FL_UP;
+        sfLinkUp(sWasUp);
+        sq80LinkUp(sWasUp);
     }
 
     uint16_t div = (sState == FL_UP && sFm1State == FL_FM1_UP && now - sHeardMs < FL_DIVERT_HOLD_MS)
@@ -417,4 +480,15 @@ bool fm1LinkTakeTempo(uint16_t* bpm) {
 void fm1LinkPoke() { sPoke = true; }
 
 bool fm1LinkUp() { return sState == FL_UP; }
+
+bool fm1LinkKeysOn() {
+    return sFm1Keys && sState == FL_UP && sFm1State == FL_FM1_UP && millis() - sHeardMs < FL_DIVERT_HOLD_MS;
+}
+
+bool fm1LinkKeys(uint8_t st, uint8_t d1, uint8_t d2) {
+    if (sState != FL_UP || st < 0x80 || st >= 0xF0) return false;
+    const uint8_t m[] = { 15, (uint8_t)(st & 0x7F), (uint8_t)(d1 & 0x7F), (uint8_t)(d2 & 0x7F) };
+    flSend(m, (st & 0xE0) == 0xC0 ? 3 : 4);      // (program change, pressure: one data byte)
+    return true;
+}
 #endif

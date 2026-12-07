@@ -11,6 +11,8 @@ void fm1LinkPoke();                // a song / setup went out: ask again for a w
 bool fm1LinkTakePatch(uint8_t* ch, uint8_t* bank, uint8_t* prog);   // a sound picked on the FM-1's panel
 bool fm1LinkTakeTempo(uint16_t* bpm);   // a tempo set on the FM-1's panel (the loop task's: the one exception)
 bool fm1LinkUp();
+bool fm1LinkKeysOn();              // the FM-1 has KEYS on (its REC lit) and the link is up
+bool fm1LinkKeys(uint8_t st, uint8_t d1, uint8_t d2);   // one message for its selected track (false: no link)
 #else
 inline bool fm1LinkTick(bool) { return false; }
 inline bool fm1LinkMidiByte(uint8_t) { return true; }
@@ -19,4 +21,6 @@ inline void fm1LinkPoke() {}
 inline bool fm1LinkTakePatch(uint8_t*, uint8_t*, uint8_t*) { return false; }
 inline bool fm1LinkTakeTempo(uint16_t*) { return false; }
 inline bool fm1LinkUp() { return false; }
+inline bool fm1LinkKeysOn() { return false; }
+inline bool fm1LinkKeys(uint8_t, uint8_t, uint8_t) { return false; }
 #endif

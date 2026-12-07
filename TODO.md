@@ -45,3 +45,27 @@ Play a full set with the server on USB while the log is captured, watching:
 - samples arriving in memory, and anything that fails to;
 - backup and restore, which read the tables that moved to PSRAM and have not
   been run since.
+
+---
+
+## SQ-80 in stereo (FM-1)
+
+Agreed 6 Dec 2026, to do after FM-1_1025 has been tried and the CPU headroom
+is known. The SQ-80 engine sums each voice to mono, (L+R)/2 in
+`sq80_voice_render`, because an FM-1 track is mono. Measured over all 168
+factory programs: 88 mono, 14 slightly stereo, 48 clearly stereo, 18 wide.
+
+- Pan following the key (JAP-KOTO, HARPSICHORD, FIDDL2, OOOZE, MTLBEL,
+  STEEL-MARIMBA, PWM DELAY) is lost completely in mono.
+- Auto-pan (CHORUS-WURLY, PHASERPAD, DREAMY-DELAY, NATIVE-DANCE) becomes a
+  tremolo.
+- Off-centre voices (PROPHET, LEAD-DELAY1/2, BIG-GATE) only lose their place.
+
+Plan: in SQ8L a voice's left and right are the same signal at two gains
+(the amp's volL / volR). So the engine renders a centre signal as now, plus
+a side signal S = x·(volL − volR)/2 into a second buffer. The FM-1 mixer
+(fx.c `mix_block`) adds S to the left and subtracts it from the right for
+that track, after the track's pan. That costs one extra per-track buffer and
+a little CPU. Decide whether S goes through the track's DIST and sends, and
+check the level against the mono sum.
+

@@ -47,6 +47,16 @@ repository: **[tonywestonuk/spampy-magitrac](https://github.com/tonywestonuk/spa
   the TRS jack and on USB. The server sends `11 12 13 14 10 OFF NOTES` at
   power-on and on every song load/NEW (`seqSendFm1Setup` in `midi_player.cpp`).
 - A battery percentage in the screen's header.
+- **SoundFonts:** every `.sf2` in `/soundfonts` on the server's card shows up
+  at the end of the FM-1's PRESETS list, one entry per file (over the USB-C
+  link), in the FM-1's preset browser: a tree of SOUNDFONTS, the file, then
+  its sounds. Landing on a file loads nothing; the SEL button flashes. Tap it and
+  the PRESETS knob steps through the sounds in that file; tap SEL again and the
+  sound shown loads (the knob stays on the sounds, to try another; HOME goes
+  back to the files). Loading has the server convert that sound (or take its
+  cached copy) into a SAMPLE user slot that the FM-1 writes to flash:
+  track 1 into USR1, track 2 into USR2, and so on. It's a panel pick only: songs
+  don't record it.
 
 Build it on macOS with Docker or Colima running:
 `SPAMPY_PRODUCT=FM-1_9NN sh ./build.sh --release 1.2-bank`. Every install needs
